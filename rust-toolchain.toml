@@ -1,0 +1,4 @@
+[toolchain]
+channel = "stable"
+# Freestanding x86-64 target. rustup installs this automatically on first build.
+targets = ["x86_64-unknown-none"]

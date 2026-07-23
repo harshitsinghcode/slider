@@ -1,0 +1,64 @@
+//! Interrupt Descriptor Table.
+//!
+//! M1 only wires up CPU exceptions, so the machine reports faults instead of
+//! silently rebooting. Hardware interrupts (timer, keyboard) arrive at M3/M3.5
+//! — the timer is what makes the scheduler preemptive, which is what makes the
+//! kill switch real.
+
+use crate::{gdt, serial_println};
+use lazy_static::lazy_static;
+use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
+
+lazy_static! {
+    static ref IDT: InterruptDescriptorTable = {
+        let mut idt = InterruptDescriptorTable::new();
+
+        idt.breakpoint.set_handler_fn(breakpoint_handler);
+        idt.page_fault.set_handler_fn(page_fault_handler);
+        idt.general_protection_fault.set_handler_fn(gpf_handler);
+
+        unsafe {
+            idt.double_fault
+                .set_handler_fn(double_fault_handler)
+                .set_stack_index(gdt::DOUBLE_FAULT_IST_INDEX);
+        }
+
+        idt
+    };
+}
+
+pub fn init() {
+    IDT.load();
+}
+
+/// `int3`. Harmless — used below to prove the IDT is live.
+extern "x86-interrupt" fn breakpoint_handler(frame: InterruptStackFrame) {
+    serial_println!("[trap] breakpoint\n{:#?}", frame);
+}
+
+extern "x86-interrupt" fn page_fault_handler(
+    frame: InterruptStackFrame,
+    code: PageFaultErrorCode,
+) {
+    use x86_64::registers::control::Cr2;
+
+    serial_println!("[trap] page fault");
+    // CR2 holds the address that was touched.
+    serial_println!("  addr : {:?}", Cr2::read());
+    serial_println!("  code : {:?}", code);
+    serial_println!("{:#?}", frame);
+
+    crate::hlt_loop();
+}
+
+extern "x86-interrupt" fn gpf_handler(frame: InterruptStackFrame, code: u64) {
+    serial_println!("[trap] general protection fault (code {})\n{:#?}", code, frame);
+    crate::hlt_loop();
+}
+
+/// Reached when a fault handler itself faults. Unrecoverable — the alternative
+/// to halting here is a triple fault, which resets the machine.
+extern "x86-interrupt" fn double_fault_handler(frame: InterruptStackFrame, _code: u64) -> ! {
+    serial_println!("[trap] DOUBLE FAULT\n{:#?}", frame);
+    crate::hlt_loop();
+}

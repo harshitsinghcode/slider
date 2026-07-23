@@ -1,0 +1,10 @@
+[package]
+name = "boot"
+version = "0.1.0"
+edition = "2021"
+
+# Runs on the host, not in Slider: builds the kernel, wraps it into bootable
+# BIOS and UEFI images, and can hand the result to QEMU.
+
+[dependencies]
+bootloader = "0.11"

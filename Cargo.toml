@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["kernel", "boot"]
+
+# The kernel cannot unwind — there is no unwinder in a freestanding binary.
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

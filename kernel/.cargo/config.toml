@@ -1,0 +1,4 @@
+# Building from inside kernel/ picks the freestanding target automatically.
+# The boot runner passes --target explicitly, so this does not affect it.
+[build]
+target = "x86_64-unknown-none"
