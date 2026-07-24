@@ -69,15 +69,66 @@ fn build_kernel(workspace: &Path) -> PathBuf {
     path
 }
 
+/// Locate QEMU.
+///
+/// The Windows installer does not add itself to PATH, so relying on PATH alone
+/// means `cargo run` fails on a machine where QEMU is installed and working.
+fn find_qemu() -> Option<String> {
+    const EXE: &str = if cfg!(windows) {
+        "qemu-system-x86_64.exe"
+    } else {
+        "qemu-system-x86_64"
+    };
+
+    // PATH first: an explicitly installed one should win over a stray copy.
+    if Command::new(EXE).arg("--version").output().is_ok() {
+        return Some(EXE.to_string());
+    }
+
+    let candidates: &[&str] = if cfg!(windows) {
+        &[
+            r"C:\Program Files\qemu",
+            r"C:\Program Files (x86)\qemu",
+            r"C:\qemu",
+        ]
+    } else {
+        &["/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"]
+    };
+
+    candidates
+        .iter()
+        .map(|dir| Path::new(dir).join(EXE))
+        .find(|path| path.exists())
+        .map(|path| path.display().to_string())
+}
+
+fn accel_for_host() -> &'static str {
+    if cfg!(windows) {
+        "accel=whpx:tcg"
+    } else if cfg!(target_os = "macos") {
+        "accel=hvf:tcg"
+    } else {
+        "accel=kvm:tcg"
+    }
+}
+
 fn run_qemu(image: &Path) {
+    let Some(qemu) = find_qemu() else {
+        eprintln!("[boot] qemu not found");
+        eprintln!("       install it, or put qemu-system-x86_64 on PATH:");
+        eprintln!("       winget install --id SoftwareFreedomConservancy.QEMU -e");
+        exit(1);
+    };
+
     println!("[boot] starting qemu — ctrl-a x to quit\n");
 
-    let status = Command::new("qemu-system-x86_64")
+    let status = Command::new(qemu)
         // Hardware acceleration, falling back to emulation. Worth ~8x on the
         // boot path: 40s of pure emulation drops to ~5s, which is the
         // difference between a usable edit-run loop and an unusable one.
-        // whpx = Windows, kvm = Linux, hvf = macOS.
-        .args(["-machine", "accel=whpx:kvm:hvf:tcg"])
+        // Named per platform — QEMU prints a warning for each accelerator it
+        // does not recognise, so listing all three everywhere is just noise.
+        .args(["-machine", accel_for_host()])
         .arg("-drive")
         .arg(format!("format=raw,file={}", image.display()))
         // Serial to the terminal: this is the kernel's only output until M3.5.
@@ -92,7 +143,6 @@ fn run_qemu(image: &Path) {
         Ok(s) => eprintln!("\n[boot] qemu exited: {s}"),
         Err(e) => {
             eprintln!("\n[boot] could not start qemu: {e}");
-            eprintln!("       is qemu-system-x86_64 on PATH?");
             exit(1);
         }
     }

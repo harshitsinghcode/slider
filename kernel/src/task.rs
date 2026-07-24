@@ -122,7 +122,4 @@ impl Task {
         }
     }
 
-    pub fn remaining_ticks(&self) -> u64 {
-        self.budget_ticks.saturating_sub(self.used_ticks)
-    }
 }
