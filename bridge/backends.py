@@ -9,7 +9,9 @@ inference when a stranger runs Slider" (DESIGN.md §12).
 from __future__ import annotations
 
 import json
+import os
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 
@@ -84,41 +86,54 @@ class BedrockBackend:
     g6.2xlarge, roughly $700/month) whether or not anything calls it, and one
     forgotten weekend clears a credit balance.
 
-    boto3 picks the credential out of the environment itself:
-    AWS_BEARER_TOKEN_BEDROCK, or normal AWS credentials. Nothing here reads the
-    token, and nothing here should.
+    A Bedrock API key is a bearer token, so this needs nothing but stdlib
+    HTTPS — no boto3, no SigV4 signing, no install step that can fail on a
+    managed Python. The bridge is meant to run wherever the user already is.
+
+    boto3 remains a fallback for ordinary AWS credentials, which do require
+    signing. Neither path reads the token itself.
     """
 
     name = "bedrock"
 
     def __init__(self, config: Config):
-        try:
-            import boto3
-        except ImportError as exc:
-            raise BackendError("boto3 is not installed: pip install boto3") from exc
-
         if not config.has_bedrock_credentials:
             raise BackendError(
-                "no Bedrock credential found. Set AWS_BEARER_TOKEN_BEDROCK "
-                "in bridge/.env or in your shell."
+                "no Bedrock credential found. Put AWS_BEARER_TOKEN_BEDROCK "
+                "in bridge/.env (copy it from .env.example), or export it."
             )
 
         self.model = config.bedrock_model
+        self.region = config.bedrock_region
         self.max_tokens = config.max_tokens
-        self.client = boto3.client("bedrock-runtime", region_name=config.bedrock_region)
+        self.bearer = os.environ.get("AWS_BEARER_TOKEN_BEDROCK")
+        self._client = None
+
+        if not self.bearer:
+            # Access keys or a profile: signing is required, so boto3 it is.
+            try:
+                import boto3
+            except ImportError as exc:
+                raise BackendError(
+                    "AWS credentials need boto3 for request signing "
+                    "(pip install --user boto3). A Bedrock API key in "
+                    "AWS_BEARER_TOKEN_BEDROCK needs no dependency at all."
+                ) from exc
+            self._client = boto3.client("bedrock-runtime", region_name=self.region)
 
     def infer(self, prompt: str) -> Completion:
         # Converse rather than InvokeModel: one message shape across every
         # model, so switching model ids does not mean rewriting the request.
-        response = self.client.converse(
-            modelId=self.model,
-            messages=[{"role": "user", "content": [{"text": prompt}]}],
-            inferenceConfig={"maxTokens": self.max_tokens},
-        )
+        body = {
+            "messages": [{"role": "user", "content": [{"text": prompt}]}],
+            "inferenceConfig": {"maxTokens": self.max_tokens},
+        }
 
-        content = response["output"]["message"]["content"]
+        payload = self._converse_signed(body) if self._client else self._converse_bearer(body)
+
+        content = payload["output"]["message"]["content"]
         text = "".join(block.get("text", "") for block in content)
-        usage = response.get("usage", {})
+        usage = payload.get("usage", {})
 
         return Completion(
             text=text,
@@ -126,6 +141,48 @@ class BedrockBackend:
             output_tokens=usage.get("outputTokens", 0),
             backend=self.name,
         )
+
+    def _converse_signed(self, body: dict) -> dict:
+        return self._client.converse(modelId=self.model, **body)
+
+    def _converse_bearer(self, body: dict) -> dict:
+        url = (
+            f"https://bedrock-runtime.{self.region}.amazonaws.com"
+            f"/model/{urllib.parse.quote(self.model, safe='')}/converse"
+        )
+
+        request = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode(),
+            headers={
+                "Authorization": f"Bearer {self.bearer}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+        )
+
+        try:
+            with urllib.request.urlopen(request, timeout=120) as response:
+                return json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode(errors="replace")[:400]
+
+            # Bedrock's own messages name the actual problem — wrong region,
+            # model not enabled, expired key — so they are passed through
+            # verbatim. Only the ones with a non-obvious next step get a hint.
+            hint = {
+                403: " — key rejected. Check it is current and that the model "
+                "is enabled in this region.",
+                404: f" — no such model in {self.region}. Confirm the id in the "
+                "Bedrock console; the family is versioned.",
+                429: " — rate limited, not broken. The request was accepted and "
+                "the account is out of quota for now. This is the argument for "
+                "SLIDER_BACKEND=ollama during development.",
+            }.get(exc.code, "")
+
+            raise BackendError(f"bedrock returned {exc.code}: {detail}{hint}") from exc
+        except urllib.error.URLError as exc:
+            raise BackendError(f"cannot reach bedrock in {self.region}: {exc}") from exc
 
 
 def build(config: Config):

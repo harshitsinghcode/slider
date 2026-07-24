@@ -27,11 +27,19 @@ For the local backend:
 ollama pull gemma3:4b
 ```
 
-For Bedrock:
+Bedrock needs nothing installed. A Bedrock API key is a bearer token, so the
+call is plain HTTPS from the standard library — no boto3, no request signing,
+no install step that can fail on a managed Python.
+
+boto3 is only needed if you authenticate with ordinary AWS access keys instead,
+which do require SigV4 signing:
 
 ```
-pip install boto3
+pip install --user boto3
 ```
+
+(`--user` matters on a conda base environment, where a plain `pip install` is
+often denied.)
 
 ## Use
 
