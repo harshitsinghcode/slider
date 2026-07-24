@@ -18,7 +18,13 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+
+# Credentials. Never commit these — and a key that has been committed once is
+# compromised even after the commit is removed, because the object stays in
+# the history and in every clone.
 .env
+*.env
+!.env.example
 
 # Editor / OS
 .vscode/
