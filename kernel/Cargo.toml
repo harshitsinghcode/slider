@@ -14,4 +14,7 @@ x86_64 = { version = "0.15", default-features = false, features = [
 ] }
 uart_16550 = "0.3"
 spin = "0.9"
+# Heap allocator. A free list is the right shape for now: agents will each get
+# their own region later, so global-heap throughput is not the bottleneck.
+linked_list_allocator = "0.10"
 lazy_static = { version = "1.5", features = ["spin_no_std"] }

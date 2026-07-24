@@ -31,9 +31,10 @@ pub fn init() {
     IDT.load();
 }
 
-/// `int3`. Harmless — used below to prove the IDT is live.
+/// `int3`. Harmless — used at boot to prove the IDT is live, so keep it to one
+/// line; the full frame dump is noise on every successful boot.
 extern "x86-interrupt" fn breakpoint_handler(frame: InterruptStackFrame) {
-    serial_println!("[trap] breakpoint\n{:#?}", frame);
+    serial_println!("[trap] breakpoint at {:?}", frame.instruction_pointer);
 }
 
 extern "x86-interrupt" fn page_fault_handler(

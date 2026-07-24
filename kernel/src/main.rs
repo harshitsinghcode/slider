@@ -2,10 +2,11 @@
 //!
 //! M0: boots.
 //! M1: serial logging, GDT/TSS, IDT, panic handler.
+//! M2: paging, frame allocator, heap.
 //!
-//! Next: M2 paging + heap, then M3 the scheduler — which is where Slider stops
-//! being a toy kernel, because the scheduler is where budget enforcement and
-//! the kill switch live. See DESIGN.md.
+//! Next: M3 the scheduler — which is where Slider stops being a toy kernel,
+//! because the scheduler is where budget enforcement and the kill switch live.
+//! See DESIGN.md.
 
 #![no_std]
 #![no_main]
@@ -13,17 +14,23 @@
 // unstable, so the kernel opts into it explicitly.
 #![feature(abi_x86_interrupt)]
 
+extern crate alloc;
+
+mod allocator;
 mod gdt;
 mod interrupts;
+mod memory;
 mod serial;
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 use bootloader_api::config::{BootloaderConfig, Mapping};
 use bootloader_api::{entry_point, BootInfo};
 use core::panic::PanicInfo;
+use x86_64::VirtAddr;
 
-/// Ask the bootloader to map all physical memory at a fixed offset. M2 needs
-/// this to build page tables — the frame allocator has to be able to touch
-/// arbitrary physical frames.
+/// Ask the bootloader to map all physical memory at a fixed offset. Without it
+/// the kernel cannot edit page tables at all — see the note in memory.rs.
 const BOOT_CONFIG: BootloaderConfig = {
     let mut config = BootloaderConfig::new_default();
     config.mappings.physical_memory = Some(Mapping::Dynamic);
@@ -33,10 +40,13 @@ const BOOT_CONFIG: BootloaderConfig = {
 entry_point!(kernel_main, config = &BOOT_CONFIG);
 
 fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
+    // Nothing here mutates boot info; downgrading keeps the borrow simple.
+    let boot_info: &'static BootInfo = boot_info;
+
     serial_println!("");
     serial_println!("   ▄▄▄  SLIDER");
     serial_println!("         an agent-native operating system");
-    serial_println!("         v{}  ·  M1", env!("CARGO_PKG_VERSION"));
+    serial_println!("         v{}  ·  M2", env!("CARGO_PKG_VERSION"));
     serial_println!("");
 
     gdt::init();
@@ -45,41 +55,76 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     interrupts::init();
     serial_println!("[boot] idt                ok");
 
-    // Prove the IDT is actually installed: this traps, the handler prints, and
-    // execution returns here. If the machine reboots instead, the IDT is wrong.
+    // Prove the IDT is actually installed: this traps, the handler returns, and
+    // execution continues. If the machine reboots instead, the IDT is wrong.
     x86_64::instructions::interrupts::int3();
     serial_println!("[boot] trap roundtrip     ok");
 
-    report_memory(boot_info);
     report_framebuffer(boot_info);
 
+    let physical_memory_offset = boot_info
+        .physical_memory_offset
+        .into_option()
+        .expect("bootloader did not map physical memory");
+
+    let mut mapper = unsafe { memory::init(VirtAddr::new(physical_memory_offset)) };
+    let mut frame_allocator =
+        unsafe { memory::BootInfoFrameAllocator::init(&boot_info.memory_regions) };
+
+    serial_println!(
+        "[boot] paging             ok  (phys mapped at {:#x})",
+        physical_memory_offset
+    );
+    serial_println!(
+        "[boot] frames             {} MiB usable",
+        frame_allocator.free_bytes() / (1024 * 1024)
+    );
+
+    allocator::init_heap(&mut mapper, &mut frame_allocator).expect("heap init failed");
+    serial_println!(
+        "[boot] heap               ok  ({} KiB at {:#x})",
+        allocator::HEAP_SIZE / 1024,
+        allocator::HEAP_START
+    );
+
+    exercise_heap();
+
     serial_println!("");
-    serial_println!("[boot] M1 complete — idle");
-    serial_println!("       next: M2 paging + heap");
+    serial_println!("[boot] M2 complete — idle");
+    serial_println!("       next: M3 scheduler");
     serial_println!("");
 
     hlt_loop()
 }
 
-/// The regions M2's frame allocator will draw from.
-fn report_memory(boot_info: &BootInfo) {
-    use bootloader_api::info::MemoryRegionKind;
+/// Prove the heap works before anything depends on it. A scheduler that fails
+/// because allocation is subtly broken is far harder to diagnose than this.
+fn exercise_heap() {
+    let boxed = Box::new(0xA9E7_u64);
+    serial_println!("[heap] Box                {:#x} at {:p}", *boxed, boxed);
 
-    let mut usable_bytes = 0u64;
-    let mut usable_regions = 0usize;
-
-    for region in boot_info.memory_regions.iter() {
-        if region.kind == MemoryRegionKind::Usable {
-            usable_bytes += region.end - region.start;
-            usable_regions += 1;
-        }
+    // Forces several reallocations, so growth is covered too, not just one
+    // fresh allocation.
+    let mut agents: Vec<u64> = Vec::new();
+    for i in 0..512 {
+        agents.push(i * i);
     }
+    serial_println!(
+        "[heap] Vec                {} items, last = {}",
+        agents.len(),
+        agents[agents.len() - 1]
+    );
 
     serial_println!(
-        "[boot] memory             {} MiB usable in {} regions",
-        usable_bytes / (1024 * 1024),
-        usable_regions
+        "[heap] in use             {} B of {} KiB",
+        allocator::used(),
+        (allocator::used() + allocator::free()) / 1024
     );
+
+    // Dropped here; the free list should reclaim it.
+    drop(agents);
+    drop(boxed);
+    serial_println!("[heap] after free         {} B in use", allocator::used());
 }
 
 /// The framebuffer the shell will eventually draw the board onto (M3.5).
