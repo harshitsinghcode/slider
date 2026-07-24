@@ -78,9 +78,20 @@ extern "x86-interrupt" fn page_fault_handler(
 ) {
     use x86_64::registers::control::Cr2;
 
+    let addr = Cr2::read();
+
+    // A fault raised by ring 3 is not a kernel bug — it is containment working.
+    // The program dies; the kernel carries on and reports what was attempted.
+    if code.contains(PageFaultErrorCode::USER_MODE) {
+        serial_println!("");
+        serial_println!("  [ring3] BLOCKED reaching {:?}", addr);
+        serial_println!("  [ring3] page is mapped without USER_ACCESSIBLE");
+        serial_println!("  [ring3] program terminated by the CPU, not by policy");
+        crate::userspace::terminate();
+    }
+
     serial_println!("[trap] page fault");
-    // CR2 holds the address that was touched.
-    serial_println!("  addr : {:?}", Cr2::read());
+    serial_println!("  addr : {:?}", addr);
     serial_println!("  code : {:?}", code);
     serial_println!("{:#?}", frame);
 

@@ -73,7 +73,17 @@ impl Scheduler {
     /// Adopt the running kernel context as task 0. Must be called before any
     /// other task is added, so index 0 is always the idle task.
     pub fn bootstrap(&mut self, name: &str) {
-        self.tasks.push(Task::bootstrap(0, name));
+        self.bootstrap_with_caps(name, CapSet::new());
+    }
+
+    /// Bootstrap with capabilities. The ring 3 demo runs before the scheduler
+    /// starts, but the syscall layer still resolves caps through the current
+    /// task, so it needs to be one.
+    pub fn bootstrap_with_caps(&mut self, name: &str, caps: CapSet) {
+        if self.tasks.is_empty() {
+            self.tasks.push(Task::bootstrap(0, name));
+        }
+        self.tasks[0].caps = caps;
         self.current = 0;
     }
 

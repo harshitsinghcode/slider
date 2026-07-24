@@ -28,6 +28,7 @@ mod sched;
 mod serial;
 mod syscall;
 mod task;
+mod userspace;
 mod vfs;
 
 use alloc::boxed::Box;
@@ -120,7 +121,45 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     pic::init();
     serial_println!("[boot] pic + timer        ok  ({} Hz)", pic::TICK_HZ);
 
+    vfs::populate();
+    serial_println!("[boot] vfs                ok");
+
+    userspace::init_syscall();
+    serial_println!("[boot] syscall gate       ok");
+
+    let (entry, stack) = userspace::load_program(
+        &mut mapper,
+        &mut frame_allocator,
+        VirtAddr::new(physical_memory_offset),
+    );
+
+    run_ring3(entry, stack);
+
     run_agents()
+}
+
+/// Run one program in ring 3, under a capability set it did not choose.
+fn run_ring3(entry: VirtAddr, stack: VirtAddr) {
+    use capability::{CapSet, Capability};
+
+    serial_println!("");
+    serial_println!("[user] entering ring 3");
+
+    // The syscall layer resolves capabilities through the scheduler, so the
+    // ring 3 program needs a task to be. Bootstrapped here and reused by the
+    // agent demo below.
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut s = sched::SCHEDULER.lock();
+        s.bootstrap_with_caps(
+            "ring3-demo",
+            CapSet::new().with(Capability::fs_read("/work/invoices")),
+        );
+    });
+
+    userspace::enter(entry, stack);
+
+    serial_println!("[user] returned to ring 0");
+    serial_println!("");
 }
 
 /// Render the board: who ran, what state they ended in, what it cost.
@@ -143,7 +182,7 @@ fn draw_board() {
     // renders as '?'.
     screen_println!(
         DIM,
-        "  an agent-native operating system        v{}  -  M4",
+        "  an agent-native operating system        v{}  -  M5",
         env!("CARGO_PKG_VERSION")
     );
     screen_println!();
@@ -187,10 +226,6 @@ fn draw_board() {
 fn run_agents() -> ! {
     use capability::{CapSet, Capability};
     use x86_64::instructions::interrupts;
-
-    vfs::populate();
-    serial_println!("[boot] vfs                ok");
-    serial_println!("");
 
     interrupts::without_interrupts(|| {
         let mut s = sched::SCHEDULER.lock();
@@ -240,8 +275,8 @@ fn run_agents() -> ! {
     draw_board();
 
     serial_println!("");
-    serial_println!("[boot] M4 complete — capabilities enforced, every call audited");
-    serial_println!("       next: M5 ring 3 (makes the above unbypassable)");
+    serial_println!("[boot] M5 complete — ring 3, syscall gate, containment proven");
+    serial_println!("       next: ELF loader, then M6 agents in userspace");
     serial_println!("");
 
     // Interrupts stay on: the keyboard handler is the only thing still running.

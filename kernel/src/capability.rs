@@ -25,6 +25,10 @@ pub enum Access {
 }
 
 #[derive(Debug, Clone)]
+// Infer and Net are declared ahead of their enforcement points (M9 and the
+// bridge). Keeping them here fixes the vocabulary now, so the grant syntax
+// does not get invented twice.
+#[allow(dead_code)]
 pub enum Capability {
     /// Read anything under this path prefix.
     FsRead(String),

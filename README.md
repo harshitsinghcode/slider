@@ -19,8 +19,30 @@ SLIDER                                    today: ₹340 left
   >_ _
 ```
 
-**Status:** M4 — capabilities enforced on every syscall, with an audit trail.
-Next up is M5: ring 3, which makes all of it unbypassable.
+**Status:** M5 — agents run in ring 3 behind a syscall gate. Capability checks
+and budgets are no longer policy an agent could walk around; the hardware
+enforces them. Next: an ELF loader, then agents move to userspace for good.
+
+The proof, from a real boot. The ring 3 program reads a file it was granted,
+is refused one it was not, then reaches for kernel memory with no syscall at
+all — and the CPU, not a check in the kernel, ends it:
+
+```
+[user] entering ring 3
+  [ring3] ring 3 reporting in
+  [audit] ring3-demo    read  /work/invoices/inv-001.txt   ok
+  [ring3] read ok, 35 bytes
+  [audit] ring3-demo    read  /secrets/.env                DENIED
+  [ring3] now reading kernel heap directly
+
+  [ring3] BLOCKED reaching Ok(VirtAddr(0x444444440000))
+  [ring3] page is mapped without USER_ACCESSIBLE
+  [ring3] program terminated by the CPU, not by policy
+[user] returned to ring 0
+```
+
+The program's next instruction would have logged `STILL ALIVE - NOT
+CONTAINED`. It never ran.
 
 Read [DESIGN.md](DESIGN.md) for the architecture, milestones, and reasoning.
 
