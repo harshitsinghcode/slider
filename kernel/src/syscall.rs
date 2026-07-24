@@ -59,6 +59,11 @@ pub fn read(path: &str) -> Result<Vec<u8>, SysError> {
 ///
 /// The VFS knows the whole tree; this returns only the part the task holds a
 /// capability for. Listing is a read, and leaking names is a read.
+///
+/// Not yet reachable from ring 3: returning a variable-length list across the
+/// syscall boundary needs a caller-supplied buffer, which is the shell's
+/// problem to define (M8). The filtering rule is the part worth fixing now.
+#[allow(dead_code)]
 pub fn list(prefix: &str) -> Result<Vec<String>, SysError> {
     let (task_name, _) = with_current(|name, _| (name, ()))?;
 

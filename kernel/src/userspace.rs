@@ -23,9 +23,9 @@ use x86_64::structures::paging::{
 };
 use x86_64::VirtAddr;
 
-/// Where the user program is mapped. Far from anything the kernel uses, so a
-/// stray pointer in either direction is obviously wrong.
-pub const USER_CODE: u64 = 0x0000_4000_0000;
+/// Top of the user stack. Agents are linked at 0x4000_0000 and grow their
+/// stack down from here — both far from anything the kernel uses, so a stray
+/// pointer in either direction is obviously wrong.
 pub const USER_STACK_TOP: u64 = 0x0000_5000_0000;
 const USER_STACK_PAGES: u64 = 4;
 
@@ -121,68 +121,59 @@ fn map_user(
     }
 }
 
-/// Where the kernel resumes once the user program exits.
-static mut KERNEL_RESUME_RSP: u64 = 0;
 /// Stack the syscall handler runs on, and the user stack parked across it.
+///
+/// Single-CPU only. A second core would need these per-CPU, reached through
+/// the GS base with `swapgs`, which is the standard arrangement and the reason
+/// that instruction exists.
 static mut SYSCALL_KERNEL_RSP: u64 = 0;
 static mut SYSCALL_USER_RSP: u64 = 0;
 
-pub fn enter(entry: VirtAddr, stack: VirtAddr) {
-    unsafe {
-        SYSCALL_KERNEL_RSP = gdt::kernel_stack_top().as_u64();
-        enter_ring3(entry.as_u64(), stack.as_u64());
-    }
-}
-
-/// Drop to ring 3.
+/// Where a scheduled agent enters ring 3 for the first time.
 ///
-/// `iretq` is the way in: it pops CS with a ring 3 selector and the privilege
-/// change happens as part of the return. There is no instruction for "lower my
-/// privilege" — you can only return into it.
+/// The context switch cannot tell this task apart from a resumed one; it just
+/// pops six registers and returns here. The three values below that were
+/// planted by `Task::user` are then popped as arguments.
+///
+/// Unlike `enter_ring3`, there is nothing to come back to: a scheduled agent
+/// leaves ring 3 only through the scheduler or by dying.
 #[unsafe(naked)]
-unsafe extern "C" fn enter_ring3(entry: u64, stack: u64) {
+pub unsafe extern "C" fn first_entry_trampoline() -> ! {
     core::arch::naked_asm!(
-        "push rbp",
-        "push rbx",
-        "push r12",
-        "push r13",
-        "push r14",
-        "push r15",
-        "lea rax, [rip + {resume}]",
-        "mov [rax], rsp",
+        "pop rdi", // argument for the agent
+        "pop rax", // entry point
+        "pop rsi", // user stack
 
-        // iretq pops, from the top: RIP, CS, RFLAGS, RSP, SS.
-        "mov rax, {user_ss}",
+        "push {user_ss}",
+        "push rsi",
+        "push 0x202", // IF set: the agent stays preemptible from its first
+        "push {user_cs}",
         "push rax",
-        "push rsi",       // user rsp
-        "mov rax, 0x202", // IF set: ring 3 stays preemptible
-        "push rax",
-        "mov rax, {user_cs}",
-        "push rax",
-        "push rdi",       // user rip
+
+        // Nothing in the kernel is reachable from ring 3, but leaving kernel
+        // pointers lying in registers is careless.
+        "xor rax, rax",
+        "xor rsi, rsi",
+        "xor rdx, rdx",
+        "xor rcx, rcx",
+        "xor r8, r8",
+        "xor r9, r9",
+        "xor r10, r10",
+        "xor r11, r11",
+
         "iretq",
-        resume = sym KERNEL_RESUME_RSP,
-        user_ss = const 0x1Bu64, // user data | RPL 3
-        user_cs = const 0x23u64, // user code | RPL 3
+        user_ss = const 0x1Bu64,
+        user_cs = const 0x23u64,
     )
 }
 
-/// Unwind back to the kernel stack `enter_ring3` parked. Never returns to the
-/// caller; it returns to `enter`.
-#[unsafe(naked)]
-unsafe extern "C" fn resume_kernel() -> ! {
-    core::arch::naked_asm!(
-        "lea rax, [rip + {resume}]",
-        "mov rsp, [rax]",
-        "pop r15",
-        "pop r14",
-        "pop r13",
-        "pop r12",
-        "pop rbx",
-        "pop rbp",
-        "ret",
-        resume = sym KERNEL_RESUME_RSP,
-    )
+/// Called by the scheduler when a task is about to run: point the kernel's
+/// entry paths at *this* task's kernel stack.
+pub fn set_kernel_stack(top: VirtAddr) {
+    crate::gdt::set_kernel_stack(top);
+    unsafe {
+        SYSCALL_KERNEL_RSP = top.as_u64();
+    }
 }
 
 /// The one door.
@@ -195,9 +186,24 @@ unsafe extern "C" fn syscall_entry() {
     core::arch::naked_asm!(
         "mov [rip + {user_rsp}], rsp",
         "mov rsp, [rip + {kernel_rsp}]",
+        // Park the user stack pointer on *this task's* kernel stack rather than
+        // leaving it in the global. The global is only a scratch slot to get
+        // here; two agents in flight would otherwise overwrite each other's.
+        "push [rip + {user_rsp}]",
 
-        "push rcx", // user return address
-        "push r11", // user rflags
+        "push rcx", // user return address, per the syscall instruction
+        "push r11", // user rflags, likewise
+
+        // Everything else must come back untouched. The architecture only
+        // licenses clobbering RCX and R11; the caller keeps believing the rest
+        // survived, and it compiled code that depends on it. `dispatch` is an
+        // ordinary C function, so it will happily use these as scratch.
+        "push rdi",
+        "push rsi",
+        "push rdx",
+        "push r8",
+        "push r9",
+        "push r10",
 
         // SysV wants the 4th argument in RCX, but `syscall` clobbers it, so the
         // convention puts it in R10. The number arrives in RAX.
@@ -205,9 +211,15 @@ unsafe extern "C" fn syscall_entry() {
         "mov r9, rax",
         "call {dispatch}",
 
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdx",
+        "pop rsi",
+        "pop rdi",
         "pop r11",
         "pop rcx",
-        "mov rsp, [rip + {user_rsp}]",
+        "pop rsp",
         "sysretq",
         user_rsp = sym SYSCALL_USER_RSP,
         kernel_rsp = sym SYSCALL_KERNEL_RSP,
@@ -218,19 +230,34 @@ unsafe extern "C" fn syscall_entry() {
 const SYS_LOG: u64 = 0;
 const SYS_READ: u64 = 1;
 const SYS_EXIT: u64 = 2;
+const SYS_WRITE: u64 = 3;
 
-/// Tear down the ring 3 program and return to the kernel.
+/// Kill the running agent after a fault it caused.
 ///
-/// Called by the page fault handler when ring 3 reaches somewhere it should
-/// not. Killing the program is the correct response to a fault it caused —
-/// the kernel is fine, and says so.
-pub fn terminate() -> ! {
-    unsafe { resume_kernel() }
+/// There is nothing to unwind to: a scheduled agent was never called, so there
+/// is no kernel frame waiting for it. It simply leaves the runnable set and
+/// halts. The next tick switches away and never comes back — its kernel stack
+/// dies with it.
+///
+/// Note the interrupts::enable(): this runs inside a fault handler, where the
+/// gate cleared IF. Without re-arming, the timer never fires again and the
+/// whole machine halts along with the agent.
+pub fn kill_current() -> ! {
+    let name = x86_64::instructions::interrupts::without_interrupts(|| {
+        crate::sched::SCHEDULER.lock().fault_current()
+    });
+
+    serial_println!("[sched] KILLED {} — faulted outside its address space", name);
+
+    x86_64::instructions::interrupts::enable();
+    loop {
+        x86_64::instructions::hlt();
+    }
 }
 
 /// Rust side of the gate. Arguments arrive in SysV order; the syscall number
 /// is moved into the sixth slot by the stub above.
-extern "C" fn dispatch(a0: u64, a1: u64, _a2: u64, _a3: u64, _a4: u64, number: u64) -> u64 {
+extern "C" fn dispatch(a0: u64, a1: u64, a2: u64, a3: u64, _a4: u64, number: u64) -> u64 {
     match number {
         SYS_LOG => {
             match user_str(a0, a1) {
@@ -242,6 +269,7 @@ extern "C" fn dispatch(a0: u64, a1: u64, _a2: u64, _a3: u64, _a4: u64, number: u
 
         SYS_READ => {
             let Some(path) = user_str(a0, a1) else {
+                serial_println!("  [ring3] bad path pointer {:#x} len {}", a0, a1);
                 return u64::MAX;
             };
             match crate::syscall::read(path) {
@@ -256,21 +284,65 @@ extern "C" fn dispatch(a0: u64, a1: u64, _a2: u64, _a3: u64, _a4: u64, number: u
             }
         }
 
-        SYS_EXIT => unsafe { resume_kernel() },
+        // Path and contents both come from ring 3, so both get range-checked.
+        SYS_WRITE => {
+            let (Some(path), Some(contents)) = (user_str(a0, a1), user_bytes(a2, a3)) else {
+                serial_println!("  [ring3] bad write arguments");
+                return u64::MAX;
+            };
+            match crate::syscall::write(path, contents) {
+                Ok(()) => contents.len() as u64,
+                Err(e) => {
+                    serial_println!("  [ring3] write {} -> {:?}", path, e);
+                    u64::MAX
+                }
+            }
+        }
+
+        // Same shape as a fault kill: leave the runnable set, then halt until
+        // the next tick switches away for good.
+        SYS_EXIT => {
+            x86_64::instructions::interrupts::without_interrupts(|| {
+                crate::sched::SCHEDULER.lock().finish_current();
+            });
+            x86_64::instructions::interrupts::enable();
+            loop {
+                x86_64::instructions::hlt();
+            }
+        }
 
         _ => u64::MAX,
     }
 }
 
+/// Lowest address a user pointer may name.
+///
+/// Not `USER_CODE`: the linker puts some read-only data well below the text
+/// segment (0x200000 in practice), so anchoring the check to the code address
+/// silently rejects every string literal that landed there.
+const USER_MIN: u64 = 0x10_0000;
+
 /// Borrow a string from user memory.
 ///
-/// Only the shape is validated here — that it lies in the user range and is
-/// UTF-8. Whether those pages are *mapped* is not this function's problem: if
-/// they are not, the access faults, which is the page tables doing their job.
+/// Only the shape is checked — that the whole span lies in the user half and
+/// parses as UTF-8. Whether those pages are *mapped* is not settled here.
+///
+/// That last part is a known weakness: an unmapped pointer faults while the
+/// kernel is dereferencing it, in ring 0, where the fault handler treats it as
+/// a kernel bug and halts. Real kernels carry a fixup table so a faulting copy
+/// returns an error instead. Until then a malicious agent can halt the machine,
+/// which is a denial of service — not an escape, but not acceptable either.
 fn user_str<'a>(ptr: u64, len: u64) -> Option<&'a str> {
-    if len > 4096 || ptr < USER_CODE || ptr >= USER_STACK_TOP {
+    core::str::from_utf8(user_bytes(ptr, len)?).ok()
+}
+
+/// Borrow a byte range from user memory. Same caveat as `user_str`.
+fn user_bytes<'a>(ptr: u64, len: u64) -> Option<&'a [u8]> {
+    if len == 0 || len > 4096 {
         return None;
     }
-    let bytes = unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) };
-    core::str::from_utf8(bytes).ok()
+    if ptr < USER_MIN || ptr.checked_add(len)? > USER_STACK_TOP {
+        return None;
+    }
+    Some(unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) })
 }

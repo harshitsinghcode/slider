@@ -19,40 +19,59 @@ SLIDER                                    today: ₹340 left
   >_ _
 ```
 
-**Status:** M5 — agents are real ELF binaries running in ring 3 behind a
-syscall gate. Capability checks and budgets are no longer policy an agent could
-walk around; the hardware enforces them. Next: moving the scheduler's agents
-into userspace too.
+**Status:** M6 — every agent is a real ELF binary running in ring 3, each in
+its own address space, preemptively scheduled under its own budget. Next: M7,
+the intent bus.
 
-The agent in [`user/`](user/src/main.rs) is compiled separately, shipped in the
-boot image as a ramdisk, and parsed by the kernel's ELF loader — data the
-kernel reads, not code linked into it. It reads a file it was granted, is
-refused one it was not, then reaches straight into the kernel heap with no
-syscall at all. The CPU, not a check in the kernel, ends it:
+Agents live in [`user/`](user/src/main.rs): compiled separately, shipped beside
+the kernel as a ramdisk, parsed by the kernel's ELF loader. Data the kernel
+reads, not code linked into it.
+
+Three of them share one CPU. Each is granted a narrow slice of the filesystem
+and nothing else. `runaway` is granted nothing, never stops on its own, and
+reaches straight into the kernel heap with no syscall at all:
 
 ```
-[boot] ramdisk            5240 bytes
-[elf]  segment            0x200000..0x200190      r--
-[elf]  segment            0x40000000..0x400000c7  r-x
-[elf]  segment            0x400010c7..0x400011dc  r--
-[elf]  entry              0x40000000  (16 KiB stack)
+[sched] spawn invoice-sum   ring 3, budget 400 ticks, caps: fs.read:/work/invoices, fs.write:/work/out
+[sched] spawn mail-triage   ring 3, budget 400 ticks, caps: fs.read:/mail
+[sched] spawn runaway       ring 3, budget  40 ticks, caps: none
 
-[user] entering ring 3
-  [ring3] agent started from ELF
-  [audit] ring3-demo    read  /work/invoices/inv-001.txt   ok
-  [ring3] read granted file: ok
-  [audit] ring3-demo    read  /secrets/.env                DENIED
-  [ring3] secrets refused, as expected
-  [ring3] now reading kernel heap directly
+  [ring3] invoice: started
+  [audit] invoice-sum   read  /work/invoices/inv-001.txt   ok
+  [ring3] mail: started
+  [audit] mail-triage   read  /mail/inbox/001.txt          ok
+  [ring3] runaway: started, will not stop on its own
 
   [ring3] BLOCKED reaching Ok(VirtAddr(0x444444440000))
   [ring3] page is mapped without USER_ACCESSIBLE
   [ring3] program terminated by the CPU, not by policy
-[user] returned to ring 0
+[sched] KILLED runaway — faulted outside its address space
+
+  [audit] invoice-sum   write /work/out/summary.txt        ok
+  [audit] invoice-sum   write /work/invoices/forged.txt    DENIED
+  [audit] invoice-sum   read  /secrets/.env                DENIED
+  [audit] mail-triage   read  /work/invoices/inv-001.txt   DENIED
 ```
 
-The agent's next line would have logged `STILL ALIVE - NOT CONTAINED`. It never
-ran. Note the segment permissions: no page is both writable and executable.
+`runaway`'s next line would have logged `STILL ALIVE - NOT CONTAINED`. It never
+ran. Note also that `invoice-sum` may write `/work/out` but not `/work/invoices`
+one directory across, and that no ELF segment is both writable and executable.
+
+The board, drawn on the framebuffer from scheduler state:
+
+```
+SLIDER
+an agent-native operating system      v0.1.0 - M6
+
+AGENTS            state          budget    capabilities
+invoice-sum       done            4/400    fs.read:/work/invoices, fs.write:/work/out
+mail-triage       done            2/400    fs.read:/mail
+runaway           KILLED fault    1/40     none
+
+11 ticks elapsed at 100 Hz
+
+>_ █
+```
 
 Read [DESIGN.md](DESIGN.md) for the architecture, milestones, and reasoning.
 

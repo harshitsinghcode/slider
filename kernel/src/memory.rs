@@ -25,6 +25,8 @@ use x86_64::structures::paging::{
 };
 use x86_64::{PhysAddr, VirtAddr};
 
+pub use x86_64::structures::paging::Mapper;
+
 /// Wrap the page tables the bootloader already built.
 ///
 /// # Safety
@@ -45,6 +47,80 @@ unsafe fn active_level_4_table(physical_memory_offset: VirtAddr) -> &'static mut
 
     // Safe only because the bootloader promised that mapping exists.
     unsafe { &mut *virt.as_mut_ptr::<PageTable>() }
+}
+
+/// Everything below this virtual address is per-task; everything above is the
+/// kernel and shared by all of them.
+///
+/// One L4 entry covers 512 GiB, so entry 0 spans 0..512 GiB. User code sits at
+/// 1 GiB and user stacks just above, both inside entry 0 — which makes "give
+/// each task its own entry 0" the entire isolation mechanism. The kernel's own
+/// mappings (physical memory at 2 TiB, the image at 128 TiB, the heap at
+/// 74 TiB) live in other entries and are copied into every address space, so
+/// the kernel stays addressable after CR3 changes underneath it.
+const USER_L4_INDEX: usize = 0;
+
+/// A task's private view of memory.
+///
+/// Two agents in the same address space can read each other by guessing
+/// addresses. Neither is privileged, so no capability check ever runs — which
+/// is exactly the ambient authority this OS exists to remove. Hence one L4
+/// table each.
+pub struct AddressSpace {
+    level_4_frame: PhysFrame,
+    physical_memory_offset: VirtAddr,
+}
+
+impl AddressSpace {
+    /// Fork the kernel's address space: same kernel mappings, empty user half.
+    pub fn new(
+        frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+        physical_memory_offset: VirtAddr,
+    ) -> AddressSpace {
+        let frame = frame_allocator
+            .allocate_frame()
+            .expect("no frame for a page table");
+
+        unsafe {
+            let table = &mut *(physical_memory_offset + frame.start_address().as_u64())
+                .as_mut_ptr::<PageTable>();
+
+            let current = active_level_4_table(physical_memory_offset);
+
+            // Shallow copy: the entries are shared, not the tables they point
+            // to. Kernel mappings are identical everywhere by construction, so
+            // a change to one is correctly visible in all.
+            for (i, entry) in current.iter().enumerate() {
+                table[i] = entry.clone();
+            }
+
+            // ... except the user half, which starts empty.
+            table[USER_L4_INDEX].set_unused();
+        }
+
+        AddressSpace {
+            level_4_frame: frame,
+            physical_memory_offset,
+        }
+    }
+
+    /// A mapper for this address space, usable while a different one is live.
+    ///
+    /// Editing a table that is not in CR3 is fine — the CPU only walks the
+    /// active one. This is how a task's pages get set up before it ever runs.
+    pub fn mapper(&mut self) -> OffsetPageTable<'_> {
+        unsafe {
+            let table = &mut *(self.physical_memory_offset
+                + self.level_4_frame.start_address().as_u64())
+                .as_mut_ptr::<PageTable>();
+            OffsetPageTable::new(table, self.physical_memory_offset)
+        }
+    }
+
+    /// The frame the scheduler writes into CR3 when this task runs.
+    pub fn frame(&self) -> PhysFrame {
+        self.level_4_frame
+    }
 }
 
 /// Hands out physical frames from the regions the bootloader marked usable.

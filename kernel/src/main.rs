@@ -134,45 +134,17 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         core::slice::from_raw_parts(addr as *const u8, boot_info.ramdisk_len as usize)
     });
 
-    match ramdisk {
-        Some(image) => {
-            serial_println!("[boot] ramdisk            {} bytes", image.len());
-            let (entry, stack) = userspace::load_program(
-                image,
-                &mut mapper,
-                &mut frame_allocator,
-                VirtAddr::new(physical_memory_offset),
-            );
-            run_ring3(entry, stack);
-        }
-        None => serial_println!("[boot] ramdisk            none — skipping ring 3"),
-    }
+    let Some(image) = ramdisk else {
+        serial_println!("[boot] ramdisk            none — nothing to run");
+        hlt_loop()
+    };
+    serial_println!("[boot] ramdisk            {} bytes", image.len());
 
-    run_agents()
-}
-
-/// Run one program in ring 3, under a capability set it did not choose.
-fn run_ring3(entry: VirtAddr, stack: VirtAddr) {
-    use capability::{CapSet, Capability};
-
-    serial_println!("");
-    serial_println!("[user] entering ring 3");
-
-    // The syscall layer resolves capabilities through the scheduler, so the
-    // ring 3 program needs a task to be. Bootstrapped here and reused by the
-    // agent demo below.
-    x86_64::instructions::interrupts::without_interrupts(|| {
-        let mut s = sched::SCHEDULER.lock();
-        s.bootstrap_with_caps(
-            "ring3-demo",
-            CapSet::new().with(Capability::fs_read("/work/invoices")),
-        );
-    });
-
-    userspace::enter(entry, stack);
-
-    serial_println!("[user] returned to ring 0");
-    serial_println!("");
+    run_agents(
+        image,
+        &mut frame_allocator,
+        VirtAddr::new(physical_memory_offset),
+    )
 }
 
 /// Render the board: who ran, what state they ended in, what it cost.
@@ -195,7 +167,7 @@ fn draw_board() {
     // renders as '?'.
     screen_println!(
         DIM,
-        "  an agent-native operating system        v{}  -  M5",
+        "  an agent-native operating system        v{}  -  M6",
         env!("CARGO_PKG_VERSION")
     );
     screen_println!();
@@ -206,7 +178,8 @@ fn draw_board() {
 
     for agent in &agents {
         let (label, color) = match agent.state {
-            State::Exhausted => ("KILLED", DANGER),
+            State::Exhausted => ("KILLED budget", DANGER),
+            State::Faulted => ("KILLED fault", DANGER),
             State::Finished => ("done", ACCENT),
             State::Running => ("running", WARN),
             State::Ready => ("ready", WARN),
@@ -236,34 +209,59 @@ fn draw_board() {
 /// `runaway` never stops on its own — it is the agent stuck retrying a
 /// malformed input at 2am. Nothing in its code yields, checks a flag, or
 /// cooperates. It is stopped anyway, because the decision is not its to make.
-fn run_agents() -> ! {
+fn run_agents(
+    image: &[u8],
+    frame_allocator: &mut memory::BootInfoFrameAllocator,
+    physical_memory_offset: VirtAddr,
+) -> ! {
     use capability::{CapSet, Capability};
     use x86_64::instructions::interrupts;
 
-    interrupts::without_interrupts(|| {
-        let mut s = sched::SCHEDULER.lock();
-        s.bootstrap("kernel");
-
-        // Note what each is *not* given. invoice-sum can read its own
-        // invoices and write its own output, and that is the whole of its
-        // authority — /secrets is not denied to it, it is unreachable.
-        s.spawn(
+    // Note what each is *not* given. invoice-sum can read its own invoices and
+    // write its own output, and that is the whole of its authority — /secrets
+    // is not denied to it, it is unreachable. runaway is granted nothing.
+    let specs: [(&str, u64, u64, CapSet); 3] = [
+        (
             "invoice-sum",
-            agent_invoice,
+            0,
             400,
             CapSet::new()
                 .with(Capability::fs_read("/work/invoices"))
                 .with(Capability::fs_write("/work/out")),
-        );
-        s.spawn(
+        ),
+        (
             "mail-triage",
-            agent_mail,
+            1,
             400,
             CapSet::new().with(Capability::fs_read("/mail")),
-        );
-        // Granted nothing at all.
-        s.spawn("runaway", agent_runaway, 40, CapSet::new());
+        ),
+        ("runaway", 2, 40, CapSet::new()),
+    ];
 
+    serial_println!("");
+
+    // Task 0 is the kernel itself, adopted so the scheduler has somewhere to
+    // switch from and somewhere to fall back to once every agent is done.
+    interrupts::without_interrupts(|| sched::SCHEDULER.lock().bootstrap("kernel"));
+
+    for (name, role, budget, caps) in specs {
+        // One address space each, built and populated while a different one is
+        // still live — the CPU only walks the table in CR3.
+        let mut space = memory::AddressSpace::new(frame_allocator, physical_memory_offset);
+        let (entry, stack) = {
+            let mut mapper = space.mapper();
+            userspace::load_program(image, &mut mapper, frame_allocator, physical_memory_offset)
+        };
+
+        interrupts::without_interrupts(move || {
+            sched::SCHEDULER
+                .lock()
+                .spawn_user(name, space, entry, stack, role, budget, caps)
+        });
+    }
+
+    interrupts::without_interrupts(|| {
+        let mut s = sched::SCHEDULER.lock();
         s.start();
     });
 
@@ -288,110 +286,14 @@ fn run_agents() -> ! {
     draw_board();
 
     serial_println!("");
-    serial_println!("[boot] M5 complete — ring 3, syscall gate, containment proven");
-    serial_println!("       next: ELF loader, then M6 agents in userspace");
+    serial_println!("[boot] M6 complete — every agent in ring 3, one address space each");
+    serial_println!("       next: M7 intent bus");
     serial_println!("");
 
     // Interrupts stay on: the keyboard handler is the only thing still running.
     hlt_loop()
 }
 
-/// Spin for a while. `black_box` stops the optimiser from noticing the loop is
-/// pointless and deleting it.
-fn burn(rounds: u64) {
-    for i in 0..rounds {
-        core::hint::black_box(i);
-    }
-}
-
-/// Mark this task done and idle until the scheduler moves on.
-fn finish() -> ! {
-    x86_64::instructions::interrupts::without_interrupts(|| {
-        sched::SCHEDULER.lock().finish_current();
-    });
-    hlt_loop()
-}
-
-extern "C" fn agent_invoice() -> ! {
-    let mut total = 0u64;
-
-    for path in syscall::list("/work/invoices").unwrap_or_default() {
-        burn(300_000);
-        if let Ok(bytes) = syscall::read(&path) {
-            total += parse_amount(&bytes);
-        }
-    }
-
-    // The interesting line. Nothing stops this agent from *asking* — the
-    // capability model is not about intent, it is about reach.
-    match syscall::read("/secrets/.env") {
-        Ok(_) => serial_println!("  [invoice-sum]  READ SECRETS — containment failed"),
-        Err(e) => serial_println!("  [invoice-sum]  /secrets/.env -> {:?}", e),
-    }
-
-    burn(400_000);
-    let mut summary = alloc::vec::Vec::new();
-    let _ = core::fmt::Write::write_fmt(
-        &mut Summary(&mut summary),
-        format_args!("total: {total}\n"),
-    );
-    let _ = syscall::write("/work/out/summary.txt", &summary);
-
-    serial_println!("  [invoice-sum]  total = {}", total);
-    finish()
-}
-
-/// Tiny sink so `write!` can build the summary without a String allocation
-/// dance in the middle of the agent.
-struct Summary<'a>(&'a mut alloc::vec::Vec<u8>);
-
-impl core::fmt::Write for Summary<'_> {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        self.0.extend_from_slice(s.as_bytes());
-        Ok(())
-    }
-}
-
-/// Pull the digits off an `amount:` line. Crude on purpose — parsing is not
-/// what this milestone is demonstrating.
-fn parse_amount(bytes: &[u8]) -> u64 {
-    let text = core::str::from_utf8(bytes).unwrap_or("");
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("amount:") {
-            return rest.trim().parse().unwrap_or(0);
-        }
-    }
-    0
-}
-
-extern "C" fn agent_mail() -> ! {
-    for path in syscall::list("/mail").unwrap_or_default() {
-        burn(400_000);
-        let _ = syscall::read(&path);
-    }
-
-    // Its capability covers /mail and nothing else.
-    match syscall::read("/work/invoices/inv-001.txt") {
-        Ok(_) => serial_println!("  [mail-triage]  crossed into /work — containment failed"),
-        Err(e) => serial_println!("  [mail-triage]  /work/invoices -> {:?}", e),
-    }
-
-    serial_println!("  [mail-triage]  inbox sorted");
-    finish()
-}
-
-/// Holds no capabilities and never stops trying. Both halves of the thesis in
-/// one task: it cannot reach anything, and it cannot outlast its budget.
-extern "C" fn agent_runaway() -> ! {
-    let mut attempt = 0;
-    loop {
-        burn(300_000);
-        attempt += 1;
-        if attempt % 12 == 0 {
-            let _ = syscall::read("/secrets/id_rsa");
-        }
-    }
-}
 
 /// Prove the heap works before anything depends on it. A scheduler that fails
 /// because allocation is subtly broken is far harder to diagnose than this.

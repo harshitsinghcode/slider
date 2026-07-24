@@ -87,7 +87,7 @@ extern "x86-interrupt" fn page_fault_handler(
         serial_println!("  [ring3] BLOCKED reaching {:?}", addr);
         serial_println!("  [ring3] page is mapped without USER_ACCESSIBLE");
         serial_println!("  [ring3] program terminated by the CPU, not by policy");
-        crate::userspace::terminate();
+        crate::userspace::kill_current();
     }
 
     serial_println!("[trap] page fault");

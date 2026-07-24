@@ -22,25 +22,38 @@ pub const DOUBLE_FAULT_IST_INDEX: u16 = 0;
 
 const DOUBLE_FAULT_STACK_SIZE: usize = 4096 * 5;
 
-lazy_static! {
-    static ref TSS: TaskStateSegment = {
-        let mut tss = TaskStateSegment::new();
+/// Not behind a lock, and not immutable, because `rsp0` has to change on every
+/// switch into a task with a different kernel stack. The GDT holds this
+/// structure's *address*, so mutating its contents is fine; moving it is not.
+static mut TSS: TaskStateSegment = TaskStateSegment::new();
 
-        // Ring 3 → ring 0 transitions land here. Set before any user code runs.
+/// Point ring 3 → ring 0 transitions at this task's kernel stack.
+///
+/// Get this wrong and two agents share a kernel stack: the second to be
+/// interrupted lands on top of the first's saved state.
+pub fn set_kernel_stack(top: VirtAddr) {
+    unsafe {
+        (*&raw mut TSS).privilege_stack_table[0] = top;
+    }
+}
+
+fn init_tss() {
+    unsafe {
+        let tss = &mut *&raw mut TSS;
+
         tss.privilege_stack_table[0] = kernel_stack_top();
 
         tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] = {
-            // Static rather than heap-allocated: there is no allocator until M2.
-            // `mut` because the linker must place this in .bss, not .rodata.
+            // Static rather than heap-allocated: the double fault stack has to
+            // exist before there is an allocator, and has to stay valid after
+            // one has failed. `mut` so the linker places it in .bss.
             static mut STACK: [u8; DOUBLE_FAULT_STACK_SIZE] = [0; DOUBLE_FAULT_STACK_SIZE];
 
             let start = VirtAddr::from_ptr(&raw const STACK);
             // Stacks grow downward on x86-64, so hand over the top address.
             start + DOUBLE_FAULT_STACK_SIZE as u64
         };
-
-        tss
-    };
+    }
 }
 
 pub struct Selectors {
@@ -70,7 +83,7 @@ lazy_static! {
         let kernel_data = gdt.append(Descriptor::kernel_data_segment()); // 0x10
         let user_data = gdt.append(Descriptor::user_data_segment()); // 0x18
         let user_code = gdt.append(Descriptor::user_code_segment()); // 0x20
-        let tss = gdt.append(Descriptor::tss_segment(&TSS)); // 0x28
+        let tss = gdt.append(Descriptor::tss_segment(unsafe { &*&raw const TSS })); // 0x28
 
         (
             gdt,
@@ -100,6 +113,9 @@ pub fn kernel_stack_top() -> VirtAddr {
 }
 
 pub fn init() {
+    // Before the GDT: building the TSS descriptor reads the structure.
+    init_tss();
+
     GDT.0.load();
 
     unsafe {

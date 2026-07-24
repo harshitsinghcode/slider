@@ -9,12 +9,15 @@
 //! interrupt the task cannot mask, using a counter it cannot reach.
 
 use crate::capability::CapSet;
+use crate::memory::AddressSpace;
 use crate::serial_println;
 use crate::task::{State, Task};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
 use spin::Mutex;
+use x86_64::structures::paging::PhysFrame;
+use x86_64::VirtAddr;
 
 /// Render a capability set for the spawn log. What an agent was granted is
 /// only meaningful if it is stated at the moment of granting.
@@ -58,6 +61,10 @@ pub struct Scheduler {
 pub struct Switch {
     pub save_to: *mut u64,
     pub load_from: u64,
+    /// Page table to install. `None` keeps the current one — kernel tasks all
+    /// share the address space they booted in.
+    pub address_space: Option<PhysFrame>,
+    pub kernel_stack: VirtAddr,
 }
 
 impl Scheduler {
@@ -87,22 +94,35 @@ impl Scheduler {
         self.current = 0;
     }
 
-    pub fn spawn(
+    /// Add a ring 3 agent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_user(
         &mut self,
         name: &str,
-        entry: extern "C" fn() -> !,
+        address_space: AddressSpace,
+        entry: VirtAddr,
+        user_stack: VirtAddr,
+        arg: u64,
         budget_ticks: u64,
         caps: CapSet,
     ) -> usize {
         let id = self.tasks.len();
         serial_println!(
-            "[sched] spawn {:<13} budget {} ticks, caps: {}",
+            "[sched] spawn {:<13} ring 3, budget {} ticks, caps: {}",
             name,
             budget_ticks,
             describe(&caps)
         );
-        self.tasks
-            .push(Task::new(id, name, entry, budget_ticks, caps));
+        self.tasks.push(Task::user(
+            id,
+            name,
+            address_space,
+            entry,
+            user_stack,
+            arg,
+            budget_ticks,
+            caps,
+        ));
         id
     }
 
@@ -154,10 +174,18 @@ impl Scheduler {
 
         let save_to = &mut self.tasks[self.current].stack_pointer as *mut u64;
         let load_from = self.tasks[next].stack_pointer;
+        let address_space = self.tasks[next].address_space.as_ref().map(|a| a.frame());
+        let kernel_stack = self.tasks[next].kernel_stack_top;
         self.current = next;
 
-        Some(Switch { save_to, load_from })
+        Some(Switch {
+            save_to,
+            load_from,
+            address_space,
+            kernel_stack,
+        })
     }
+
 
     /// Round robin: scan forward from the current task, wrapping. Falls back to
     /// task 0, which is always runnable.
@@ -177,6 +205,15 @@ impl Scheduler {
         if self.current != 0 {
             self.tasks[self.current].state = State::Finished;
         }
+    }
+
+    /// Remove the running task from the runnable set after a fault. Returns its
+    /// name for the log.
+    pub fn fault_current(&mut self) -> String {
+        if self.current != 0 {
+            self.tasks[self.current].state = State::Faulted;
+        }
+        self.tasks[self.current].name.clone()
     }
 
     pub fn report(&self) {
@@ -224,26 +261,25 @@ impl Scheduler {
 /// `switch` must come from `Scheduler::tick`, so the pointers refer to live
 /// tasks and `load_from` is a stack prepared by `Task::new` or saved here.
 pub unsafe fn perform(switch: Switch) {
-    unsafe { context_switch(switch.save_to, switch.load_from) }
-}
+    // Before the stack swap, and in this order:
+    //
+    // CR3 first. Safe mid-function because every address space carries the
+    // same kernel mappings, so this code and this stack stay addressable
+    // across the write. Only the user half changes underneath us, and we are
+    // not in it.
+    if let Some(frame) = switch.address_space {
+        use x86_64::registers::control::{Cr3, Cr3Flags};
+        let (current, _) = Cr3::read();
+        // Skipped when unchanged: writing CR3 flushes the whole TLB.
+        if current != frame {
+            unsafe { Cr3::write(frame, Cr3Flags::empty()) };
+        }
+    }
 
-/// First instructions a brand-new task ever executes.
-///
-/// A task that was preempted earlier resumes with an `iretq` still pending,
-/// which restores the interrupt flag for it. A task being entered for the very
-/// first time has no such frame — it arrives straight out of `ret`, with
-/// interrupts still disabled by the gate that got us into the timer handler.
-/// It would then run forever without another tick: unpreemptable, and beyond
-/// the reach of its own budget.
-///
-/// `Task::new` leaves the real entry point just above this on the stack, so the
-/// `ret` below falls through into it.
-#[unsafe(naked)]
-pub(crate) unsafe extern "C" fn task_entry_trampoline() {
-    core::arch::naked_asm!(
-        "sti", // re-arm preemption before any task code runs
-        "ret", // ... then continue into the entry point
-    )
+    // Then the kernel stack, so the incoming task's next trap lands on its own.
+    crate::userspace::set_kernel_stack(switch.kernel_stack);
+
+    unsafe { context_switch(switch.save_to, switch.load_from) }
 }
 
 /// Swap stacks.
