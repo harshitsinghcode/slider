@@ -20,4 +20,15 @@ linked_list_allocator = "0.10"
 # Legacy 8259 PIC. Enough to get a timer tick, which is all preemption needs.
 # APIC becomes necessary only for multicore, which is far out of scope.
 pic8259 = "0.11"
+# Pre-rasterised glyphs. Rendering a TTF in-kernel would mean a font engine,
+# floating point and an allocator on the draw path — none of it worth it for a
+# fixed-size console.
+noto-sans-mono-bitmap = { version = "0.3", default-features = false, features = [
+    "regular",
+    "size_16",
+    "unicode-basic-latin",
+] }
+# PS/2 scancode decoding. Works in every VM; real hardware needs xHCI, which is
+# weeks of driver on its own and deliberately deferred.
+pc-keyboard = "0.7"
 lazy_static = { version = "1.5", features = ["spin_no_std"] }

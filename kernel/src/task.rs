@@ -71,7 +71,7 @@ impl Task {
             sp = sp.sub(1);
             sp.write(entry as usize as u64); // the trampoline's `ret` lands here
             sp = sp.sub(1);
-            sp.write(crate::sched::task_entry_trampoline as usize as u64);
+            sp.write(crate::sched::task_entry_trampoline as *const () as usize as u64);
             for _ in 0..6 {
                 sp = sp.sub(1);
                 sp.write(0); // rbp, rbx, r12, r13, r14, r15

@@ -17,8 +17,10 @@
 extern crate alloc;
 
 mod allocator;
+mod console;
 mod gdt;
 mod interrupts;
+mod keyboard;
 mod memory;
 mod pic;
 mod sched;
@@ -43,7 +45,18 @@ const BOOT_CONFIG: BootloaderConfig = {
 entry_point!(kernel_main, config = &BOOT_CONFIG);
 
 fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
-    // Nothing here mutates boot info; downgrading keeps the borrow simple.
+    // Take the framebuffer before anything else, while boot info is still
+    // exclusive. Rebuilt as a 'static slice because the mapping outlives the
+    // borrow — the bootloader maps it for the lifetime of the kernel, and this
+    // is the only Console that will ever exist for it.
+    let framebuffer = boot_info.framebuffer.as_mut().map(|fb| {
+        let info = fb.info();
+        let buffer = fb.buffer_mut();
+        let (ptr, len) = (buffer.as_mut_ptr(), buffer.len());
+        (unsafe { core::slice::from_raw_parts_mut(ptr, len) }, info)
+    });
+
+    // Nothing after this mutates boot info; downgrading keeps borrows simple.
     let boot_info: &'static BootInfo = boot_info;
 
     serial_println!("");
@@ -92,10 +105,71 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     exercise_heap();
 
+    // Only now — the console allocates, so it has to come after the heap.
+    match framebuffer {
+        Some((buffer, info)) => {
+            unsafe { console::init(buffer, info) };
+            serial_println!("[boot] console            ok");
+        }
+        None => serial_println!("[boot] console            unavailable"),
+    }
+
     pic::init();
     serial_println!("[boot] pic + timer        ok  ({} Hz)", pic::TICK_HZ);
 
     run_agents()
+}
+
+/// Render the board: who ran, what state they ended in, what it cost.
+///
+/// Reads straight from scheduler state — this is not a mock-up of the UI in
+/// DESIGN.md §6, it is that UI drawn from the kernel's own bookkeeping.
+fn draw_board() {
+    use console::{ACCENT, DANGER, DIM, FG, WARN};
+    use task::State;
+
+    let (agents, ticks) = x86_64::instructions::interrupts::without_interrupts(|| {
+        let s = sched::SCHEDULER.lock();
+        (s.snapshot(), s.ticks)
+    });
+
+    console::with(|c| c.clear());
+
+    screen_println!(ACCENT, "  SLIDER");
+    // ASCII only: the embedded font ships basic-latin, so anything else
+    // renders as '?'.
+    screen_println!(
+        DIM,
+        "  an agent-native operating system        v{}  -  M3.5",
+        env!("CARGO_PKG_VERSION")
+    );
+    screen_println!();
+    screen_println!(DIM, "  AGENTS                          state        budget");
+
+    for agent in &agents {
+        let (label, color) = match agent.state {
+            State::Exhausted => ("KILLED", DANGER),
+            State::Finished => ("done", ACCENT),
+            State::Running => ("running", WARN),
+            State::Ready => ("ready", WARN),
+        };
+
+        screen_print!(FG, "  {:<14}", agent.name.as_str());
+        screen_print!(color, "  {:<12}", label);
+        screen_println!(
+            DIM,
+            "  {:>3}/{} ticks",
+            agent.used_ticks,
+            agent.budget_ticks
+        );
+    }
+
+    screen_println!();
+    screen_println!(DIM, "  {} ticks elapsed at {} Hz", ticks, pic::TICK_HZ);
+    screen_println!();
+
+    // The prompt sits below whatever the board printed.
+    keyboard::set_prompt_row(6 + agents.len() + 3);
 }
 
 /// Three agents on one CPU, to show the thing Slider is actually for.
@@ -133,11 +207,14 @@ fn run_agents() -> ! {
 
     interrupts::without_interrupts(|| sched::SCHEDULER.lock().report());
 
+    draw_board();
+
     serial_println!("");
-    serial_println!("[boot] M3 complete — idle");
-    serial_println!("       next: M3.5 framebuffer + keyboard");
+    serial_println!("[boot] M3.5 complete — board on screen, keyboard live");
+    serial_println!("       next: M4 capability table");
     serial_println!("");
 
+    // Interrupts stay on: the keyboard handler is the only thing still running.
     hlt_loop()
 }
 

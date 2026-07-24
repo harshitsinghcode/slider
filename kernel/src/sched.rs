@@ -10,8 +10,17 @@
 
 use crate::serial_println;
 use crate::task::{State, Task};
+use alloc::string::String;
 use alloc::vec::Vec;
 use spin::Mutex;
+
+/// A task as the board sees it.
+pub struct TaskView {
+    pub name: String,
+    pub state: State,
+    pub used_ticks: u64,
+    pub budget_ticks: u64,
+}
 
 pub static SCHEDULER: Mutex<Scheduler> = Mutex::new(Scheduler::new());
 
@@ -141,6 +150,21 @@ impl Scheduler {
 
     pub fn all_done(&self) -> bool {
         self.tasks.iter().skip(1).all(|t| !t.is_runnable())
+    }
+
+    /// Copy out what the board needs, so the renderer never holds this lock
+    /// while drawing. Skips task 0 — the idle task is not an agent.
+    pub fn snapshot(&self) -> Vec<TaskView> {
+        self.tasks
+            .iter()
+            .skip(1)
+            .map(|t| TaskView {
+                name: t.name.clone(),
+                state: t.state,
+                used_ticks: t.used_ticks,
+                budget_ticks: t.budget_ticks,
+            })
+            .collect()
     }
 }
 

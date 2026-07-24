@@ -25,6 +25,7 @@ lazy_static! {
         }
 
         idt[Irq::Timer.as_u8()].set_handler_fn(timer_handler);
+        idt[Irq::Keyboard.as_u8()].set_handler_fn(keyboard_handler);
 
         idt
     };
@@ -50,6 +51,19 @@ extern "x86-interrupt" fn timer_handler(_frame: InterruptStackFrame) {
     if let Some(switch) = decision {
         unsafe { sched::perform(switch) };
     }
+}
+
+extern "x86-interrupt" fn keyboard_handler(_frame: InterruptStackFrame) {
+    use x86_64::instructions::port::Port;
+
+    // The controller latches one byte at 0x60 and will not raise IRQ1 again
+    // until it is read, so this must happen even if nothing wants the key.
+    let mut port: Port<u8> = Port::new(0x60);
+    let scancode: u8 = unsafe { port.read() };
+
+    crate::keyboard::handle_scancode(scancode);
+
+    pic::end_of_interrupt(Irq::Keyboard);
 }
 
 /// `int3`. Harmless — used at boot to prove the IDT is live, so keep it to one
