@@ -25,8 +25,6 @@ use x86_64::structures::paging::{
 };
 use x86_64::{PhysAddr, VirtAddr};
 
-pub use x86_64::structures::paging::Mapper;
-
 /// Wrap the page tables the bootloader already built.
 ///
 /// # Safety
