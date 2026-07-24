@@ -9,6 +9,9 @@
 
 #![no_std]
 #![no_main]
+// Interrupt handlers use a special calling convention the CPU requires. Still
+// unstable, so the kernel opts into it explicitly.
+#![feature(abi_x86_interrupt)]
 
 mod gdt;
 mod interrupts;

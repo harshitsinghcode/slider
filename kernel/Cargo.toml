@@ -5,7 +5,13 @@ edition = "2021"
 
 [dependencies]
 bootloader_api = "0.11"
-x86_64 = "0.15"
+# Picking features by hand rather than taking the "nightly" bundle: that bundle
+# also enables step_trait, whose impl in this crate no longer matches rustc's
+# Step definition and fails to compile.
+x86_64 = { version = "0.15", default-features = false, features = [
+    "instructions",
+    "abi_x86_interrupt",
+] }
 uart_16550 = "0.3"
 spin = "0.9"
 lazy_static = { version = "1.5", features = ["spin_no_std"] }

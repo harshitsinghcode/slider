@@ -1,4 +1,11 @@
 [toolchain]
-channel = "stable"
+# Nightly is required: `extern "x86-interrupt"` (abi_x86_interrupt) is still
+# unstable, and interrupt handlers cannot be written without it.
+channel = "nightly"
 # Freestanding x86-64 target. rustup installs this automatically on first build.
 targets = ["x86_64-unknown-none"]
+
+# rust-src: the bootloader crate compiles its own BIOS/UEFI stages from source
+# and needs core/alloc sources to do it.
+# llvm-tools: used to turn those stages into flat binaries.
+components = ["rust-src", "llvm-tools"]
