@@ -1,6 +1,10 @@
 [workspace]
 resolver = "2"
 members = ["kernel", "boot"]
+# A bare `cargo build` must not try to build the kernel, which would use the
+# host target and fail — it is freestanding and only valid for
+# x86_64-unknown-none. The runner builds it with the right target.
+default-members = ["boot"]
 
 # The kernel cannot unwind — there is no unwinder in a freestanding binary.
 [profile.dev]
