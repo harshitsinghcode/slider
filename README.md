@@ -19,9 +19,24 @@ SLIDER                                    today: ₹340 left
   >_ _
 ```
 
-**Status:** design locked, implementation not started.
+**Status:** M1 — boots in QEMU with serial logging, GDT/TSS, IDT and a panic
+handler. Next up is M2: paging and a heap.
 
 Read [DESIGN.md](DESIGN.md) for the architecture, milestones, and reasoning.
+
+```
+   ▄▄▄  SLIDER
+         an agent-native operating system
+         v0.1.0  ·  M1
+
+[boot] gdt + tss          ok
+[boot] idt                ok
+[boot] trap roundtrip     ok
+[boot] memory             248 MiB usable in 3 regions
+[boot] framebuffer        1280x720  Bgr  24 bpp
+
+[boot] M1 complete — idle
+```
 
 ## Why
 
@@ -45,11 +60,21 @@ It's a control room for agents, not a place you work yourself.
 
 ## Build
 
-Not buildable yet — nothing is implemented. Prerequisites:
+Prerequisites:
 
 ```
 winget install --id Rustlang.Rustup -e
 winget install --id SoftwareFreedomConservancy.QEMU -e
+```
+
+`rust-toolchain.toml` pins nightly and pulls the `x86_64-unknown-none` target
+plus the `rust-src` and `llvm-tools` components automatically. Nightly is
+required because `extern "x86-interrupt"` is still unstable, and interrupt
+handlers cannot be written without it.
+
+```
+cargo run -p boot           # build kernel + BIOS/UEFI disk images
+cargo run -p boot -- run    # ... and boot it in QEMU
 ```
 
 ## License
