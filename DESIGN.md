@@ -256,6 +256,62 @@ Because the backend is pluggable, model choice is a *product* decision, not a
 kernel one. Users can later supply their own Ollama, Bedrock, or Anthropic
 credentials. That also answers the BYO-key question in §12.
 
+## 9.5 Authoring agents — and the LangChain question
+
+Writing an agent must be easy, or nobody writes one. The obvious answer is
+"ship LangChain / LangGraph inside Slider". That does not work, and it turns
+out not to be what is wanted anyway.
+
+**Why it does not work:** they are Python. Running them inside Slider means
+porting CPython — libc, VFS, threads, sockets, dynamic linking, signals. That
+is 6-12 months *on top of* everything else in this document. It is the wall
+every hobby OS hits.
+
+**Why LangGraph is not needed anyway:** it exists because the OS underneath it
+doesn't do these things. Slider does.
+
+| LangGraph provides | Slider kernel already has |
+|---|---|
+| agent state machine | agent as a kernel primitive |
+| checkpoint / resume | freeze + resume across reboot (M10) |
+| retries, timeouts | scheduler + budget |
+| step tracing | built-in audit trail |
+| parallel agents | the scheduler |
+
+LangGraph *simulates* these in Python because Linux offers none of them.
+Hosting it on Slider would mean re-implementing the kernel's job in userspace.
+So Slider's native API **replaces** LangGraph rather than hosting it.
+
+### What we actually do
+
+**1. LangChain runs on the host bridge (M9, free).** The bridge is already
+Python. Its real value is the ~500 integrations — PDF loaders, parsers, Gmail
+/ Notion / Slack connectors — not its orchestration. Those run host-side and
+are reached from Slider as capabilities. Zero porting.
+
+**2. `slider-sdk` — a familiar authoring API.** Shaped like LangGraph so its
+users feel at home, but compiling straight down to kernel primitives:
+
+```rust
+agent("invoice-sum")
+    .cap(fs::read("/work/invoices"))
+    .cap(fs::write("/work/out"))
+    .budget(rupees(80), minutes(15))
+    .step("read",  |ctx| ctx.list("/work/invoices"))
+    .step("think", |ctx| ctx.infer("total per client"))
+    .step("write", |ctx| ctx.write("summary.xlsx"))
+    .spawn();
+```
+
+The difference from LangGraph is not the shape — it is that `cap` and `budget`
+are enforced by the **kernel**. A library can be talked out of its own limits
+by the code it is running. A scheduler cannot.
+
+**3. Third-party agent code — later.** If arbitrary untrusted agent code ever
+needs to run natively, a **WASM runtime** is a far more tractable target than
+a CPython port, and fits the capability model well. Deferred; not on the
+critical path.
+
 ## 10. Milestones
 
 | # | Deliverable | Target |
@@ -301,6 +357,14 @@ settings baked in; the web build needs hardware assumptions kept minimal
 **In the OVA, enable the serial console.** It is off by default in VMs, and
 Slider's early output goes to serial — without it users see a blank screen and
 assume it crashed.
+
+**AWS AMI — deferred, and further than it looks.** Running Slider on EC2 would
+be a genuine distribution path (connect from a browser, no VM setup). But EC2
+Nitro does not speak virtio: storage is **NVMe** and networking is **ENA**, so
+it needs two drivers that the QEMU/VirtualBox path never exercises. On top of
+that, VM Import/Export validates the guest OS and rejects unrecognised ones.
+This lands *after* the native-driver phase, not before. Also note AMI creation
+runs a billable EC2 instance — easy to leave running.
 
 QEMU stays a **development tool**, never shipped. `cargo run` → boots in
 QEMU in seconds. Without it, every change means flashing a USB and rebooting,
