@@ -19,6 +19,7 @@ extern crate alloc;
 mod allocator;
 mod capability;
 mod console;
+mod elf;
 mod gdt;
 mod interrupts;
 mod keyboard;
@@ -127,13 +128,25 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     userspace::init_syscall();
     serial_println!("[boot] syscall gate       ok");
 
-    let (entry, stack) = userspace::load_program(
-        &mut mapper,
-        &mut frame_allocator,
-        VirtAddr::new(physical_memory_offset),
-    );
+    // The agent arrives as a ramdisk beside the kernel — an ELF the kernel
+    // parses, not code linked into it.
+    let ramdisk = boot_info.ramdisk_addr.into_option().map(|addr| unsafe {
+        core::slice::from_raw_parts(addr as *const u8, boot_info.ramdisk_len as usize)
+    });
 
-    run_ring3(entry, stack);
+    match ramdisk {
+        Some(image) => {
+            serial_println!("[boot] ramdisk            {} bytes", image.len());
+            let (entry, stack) = userspace::load_program(
+                image,
+                &mut mapper,
+                &mut frame_allocator,
+                VirtAddr::new(physical_memory_offset),
+            );
+            run_ring3(entry, stack);
+        }
+        None => serial_println!("[boot] ramdisk            none — skipping ring 3"),
+    }
 
     run_agents()
 }

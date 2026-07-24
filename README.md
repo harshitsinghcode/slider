@@ -19,20 +19,30 @@ SLIDER                                    today: ₹340 left
   >_ _
 ```
 
-**Status:** M5 — agents run in ring 3 behind a syscall gate. Capability checks
-and budgets are no longer policy an agent could walk around; the hardware
-enforces them. Next: an ELF loader, then agents move to userspace for good.
+**Status:** M5 — agents are real ELF binaries running in ring 3 behind a
+syscall gate. Capability checks and budgets are no longer policy an agent could
+walk around; the hardware enforces them. Next: moving the scheduler's agents
+into userspace too.
 
-The proof, from a real boot. The ring 3 program reads a file it was granted,
-is refused one it was not, then reaches for kernel memory with no syscall at
-all — and the CPU, not a check in the kernel, ends it:
+The agent in [`user/`](user/src/main.rs) is compiled separately, shipped in the
+boot image as a ramdisk, and parsed by the kernel's ELF loader — data the
+kernel reads, not code linked into it. It reads a file it was granted, is
+refused one it was not, then reaches straight into the kernel heap with no
+syscall at all. The CPU, not a check in the kernel, ends it:
 
 ```
+[boot] ramdisk            5240 bytes
+[elf]  segment            0x200000..0x200190      r--
+[elf]  segment            0x40000000..0x400000c7  r-x
+[elf]  segment            0x400010c7..0x400011dc  r--
+[elf]  entry              0x40000000  (16 KiB stack)
+
 [user] entering ring 3
-  [ring3] ring 3 reporting in
+  [ring3] agent started from ELF
   [audit] ring3-demo    read  /work/invoices/inv-001.txt   ok
-  [ring3] read ok, 35 bytes
+  [ring3] read granted file: ok
   [audit] ring3-demo    read  /secrets/.env                DENIED
+  [ring3] secrets refused, as expected
   [ring3] now reading kernel heap directly
 
   [ring3] BLOCKED reaching Ok(VirtAddr(0x444444440000))
@@ -41,8 +51,8 @@ all — and the CPU, not a check in the kernel, ends it:
 [user] returned to ring 0
 ```
 
-The program's next instruction would have logged `STILL ALIVE - NOT
-CONTAINED`. It never ran.
+The agent's next line would have logged `STILL ALIVE - NOT CONTAINED`. It never
+ran. Note the segment permissions: no page is both writable and executable.
 
 Read [DESIGN.md](DESIGN.md) for the architecture, milestones, and reasoning.
 
@@ -117,8 +127,20 @@ required because `extern "x86-interrupt"` is still unstable, and interrupt
 handlers cannot be written without it.
 
 ```
-cargo run -p boot           # build kernel + BIOS/UEFI disk images
-cargo run -p boot -- run    # ... and boot it in QEMU
+cargo run -p boot                     # build kernel + agent + disk images
+cargo run -p boot -- run              # ... and boot it in QEMU
+cargo run -p boot -- run --headless   # serial only, no window
+```
+
+QEMU does not need to be on PATH; the runner looks in the usual install
+locations. Quit with ctrl-a x.
+
+## Layout
+
+```
+kernel/   the kernel: scheduler, capabilities, syscalls, console, ELF loader
+user/     a ring 3 agent, its own workspace — different target, different flags
+boot/     builds both and wraps them into bootable BIOS/UEFI images
 ```
 
 ## License

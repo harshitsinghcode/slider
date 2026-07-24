@@ -1,0 +1,24 @@
+# Its own workspace, so the outer one does not adopt it.
+[workspace]
+
+[package]
+name = "user"
+version = "0.1.0"
+edition = "2021"
+
+# Deliberately outside the workspace. It builds for a different target with
+# different link flags, and the kernel's build must not drag it in implicitly —
+# it is data to the kernel, not a dependency.
+
+[[bin]]
+name = "agent"
+path = "src/main.rs"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+# Symbols would triple the size of something the kernel copies at boot.
+strip = true
+
+[profile.dev]
+panic = "abort"

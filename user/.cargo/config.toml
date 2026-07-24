@@ -1,0 +1,10 @@
+[build]
+target = "x86_64-unknown-none"
+
+[target.x86_64-unknown-none]
+rustflags = [
+    # Load at a fixed address. Slider has no dynamic loader and no relocation
+    # processing, so the program has to be linked where it will run.
+    "-C", "link-arg=-Ttext=0x40000000",
+    "-C", "relocation-model=static",
+]

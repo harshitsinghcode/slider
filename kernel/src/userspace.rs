@@ -29,76 +29,6 @@ pub const USER_CODE: u64 = 0x0000_4000_0000;
 pub const USER_STACK_TOP: u64 = 0x0000_5000_0000;
 const USER_STACK_PAGES: u64 = 4;
 
-// A ring 3 program, assembled here rather than loaded from disk.
-//
-// M5 is about the privilege boundary; parsing ELF is a separate problem and
-// lands with the loader. The code is position-independent (RIP-relative) so it
-// can simply be copied to any page and jumped to.
-//
-// It reads a file it *was* granted, then one it was not, then reaches for
-// kernel memory with no syscall at all — the same story as M4, except the
-// agent now physically cannot cheat.
-core::arch::global_asm!(
-    r#"
-.section .rodata
-.global USER_PROGRAM_START
-.global USER_PROGRAM_END
-USER_PROGRAM_START:
-    // log("ring 3 reporting in")
-    mov rax, 0
-    lea rdi, [rip + 3f]
-    mov rsi, 19
-    syscall
-
-    // read("/work/invoices/inv-001.txt") -- granted
-    mov rax, 1
-    lea rdi, [rip + 4f]
-    mov rsi, 26
-    syscall
-
-    // read("/secrets/.env") -- not granted
-    mov rax, 1
-    lea rdi, [rip + 5f]
-    mov rsi, 13
-    syscall
-
-    // Touch kernel memory directly -- no syscall, no permission asked.
-    // The heap lives at 0x4444_4444_0000 and is mapped without
-    // USER_ACCESSIBLE, so this must fault. If it ever returns, ring 3
-    // is not containing anything and the milestone is a lie.
-    mov rax, 0
-    lea rdi, [rip + 6f]
-    mov rsi, 32
-    syscall
-
-    movabs rcx, 0x444444440000
-    mov rax, [rcx]
-
-    // Unreachable.
-    mov rax, 0
-    lea rdi, [rip + 7f]
-    mov rsi, 31
-    syscall
-
-    // exit()
-    mov rax, 2
-    syscall
-2:  jmp 2b
-
-3:  .ascii "ring 3 reporting in"
-4:  .ascii "/work/invoices/inv-001.txt"
-5:  .ascii "/secrets/.env"
-6:  .ascii "now reading kernel heap directly"
-7:  .ascii "STILL ALIVE - NOT CONTAINED"
-USER_PROGRAM_END:
-"#
-);
-
-extern "C" {
-    static USER_PROGRAM_START: u8;
-    static USER_PROGRAM_END: u8;
-}
-
 /// Point the CPU at our syscall handler and enable the instruction.
 pub fn init_syscall() {
     let sel = gdt::selectors();
@@ -129,36 +59,17 @@ pub fn init_syscall() {
     }
 }
 
-/// Map the user program and its stack, then return the entry point.
+/// Load an agent from the ramdisk and give it a stack.
+///
+/// Returns the entry point and initial stack pointer.
 pub fn load_program(
+    image: &[u8],
     mapper: &mut impl Mapper<Size4KiB>,
     frame_allocator: &mut BootInfoFrameAllocator,
     physical_memory_offset: VirtAddr,
 ) -> (VirtAddr, VirtAddr) {
-    let start = &raw const USER_PROGRAM_START as usize;
-    let end = &raw const USER_PROGRAM_END as usize;
-    let len = end - start;
-    assert!(len <= 4096, "user program outgrew one page");
-
-    let frame = frame_allocator
-        .allocate_frame()
-        .expect("no frame for user code");
-
-    // Write through the physical-memory mapping rather than through the user
-    // mapping, so the page can be mapped executable-but-not-writable. A page
-    // that is both is a gift to anyone who finds a bug in it.
-    unsafe {
-        let dst = (physical_memory_offset + frame.start_address().as_u64()).as_mut_ptr::<u8>();
-        core::ptr::copy_nonoverlapping(start as *const u8, dst, len);
-    }
-
-    map_user(
-        mapper,
-        frame_allocator,
-        Page::containing_address(VirtAddr::new(USER_CODE)),
-        frame,
-        PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE,
-    );
+    let program = crate::elf::load(image, mapper, frame_allocator, physical_memory_offset)
+        .expect("agent image is not a loadable ELF");
 
     for i in 1..=USER_STACK_PAGES {
         let frame = frame_allocator
@@ -177,12 +88,13 @@ pub fn load_program(
         );
     }
 
-    serial_println!("[user] program            {} bytes at {:#x}", len, USER_CODE);
+    serial_println!(
+        "[elf]  entry              {:#x}  ({} KiB stack)",
+        program.entry.as_u64(),
+        USER_STACK_PAGES * 4
+    );
 
-    (
-        VirtAddr::new(USER_CODE),
-        VirtAddr::new(USER_STACK_TOP - 16),
-    )
+    (program.entry, VirtAddr::new(USER_STACK_TOP - 16))
 }
 
 /// Map one page for ring 3.

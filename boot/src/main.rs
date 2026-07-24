@@ -13,20 +13,31 @@ use std::process::{exit, Command};
 const KERNEL_TARGET: &str = "x86_64-unknown-none";
 
 fn main() {
-    let run = std::env::args().any(|a| a == "run");
+    let args: Vec<String> = std::env::args().collect();
+    let run = args.iter().any(|a| a == "run");
+    // No QEMU window: serial goes to this terminal and nothing else appears.
+    // Useful when the framebuffer is not what you are looking at.
+    let headless = args.iter().any(|a| a == "--headless");
 
     let workspace = workspace_root();
     let kernel = build_kernel(&workspace);
+    let agent = build_user(&workspace);
 
     let out = workspace.join("target");
     let bios = out.join("slider-bios.img");
     let uefi = out.join("slider-uefi.img");
 
     println!("[boot] writing images");
+    // The agent rides along as a ramdisk rather than being linked into the
+    // kernel. It is data the kernel parses at boot, and keeping it at arm's
+    // length keeps that honest — the loader cannot quietly rely on knowing
+    // what it is loading.
     bootloader::BiosBoot::new(&kernel)
+        .set_ramdisk(&agent)
         .create_disk_image(&bios)
         .expect("failed to create BIOS image");
     bootloader::UefiBoot::new(&kernel)
+        .set_ramdisk(&agent)
         .create_disk_image(&uefi)
         .expect("failed to create UEFI image");
 
@@ -34,9 +45,10 @@ fn main() {
     println!("       uefi  {}", uefi.display());
 
     if run {
-        run_qemu(&bios);
+        run_qemu(&bios, headless);
     } else {
         println!("[boot] pass `-- run` to boot it in QEMU");
+        println!("       add --headless for serial only, no window");
     }
 }
 
@@ -102,6 +114,40 @@ fn find_qemu() -> Option<String> {
         .map(|path| path.display().to_string())
 }
 
+/// Build the ring 3 agent.
+///
+/// Its own workspace with its own target dir: it links at a fixed address with
+/// flags that would be wrong for anything else, and a nested cargo invocation
+/// sharing a target directory contends on the same lock.
+fn build_user(workspace: &Path) -> PathBuf {
+    println!("[boot] building agent  ({KERNEL_TARGET}, release)");
+
+    let dir = workspace.join("user");
+    let status = Command::new(env!("CARGO"))
+        .current_dir(&dir)
+        .args(["build", "--release"])
+        .status()
+        .expect("failed to invoke cargo for the agent");
+
+    if !status.success() {
+        eprintln!("[boot] agent build failed");
+        exit(1);
+    }
+
+    let path = dir
+        .join("target")
+        .join(KERNEL_TARGET)
+        .join("release")
+        .join("agent");
+
+    if !path.exists() {
+        eprintln!("[boot] agent binary missing at {}", path.display());
+        exit(1);
+    }
+
+    path
+}
+
 fn accel_for_host() -> &'static str {
     if cfg!(windows) {
         "accel=whpx:tcg"
@@ -112,7 +158,7 @@ fn accel_for_host() -> &'static str {
     }
 }
 
-fn run_qemu(image: &Path) {
+fn run_qemu(image: &Path, headless: bool) {
     let Some(qemu) = find_qemu() else {
         eprintln!("[boot] qemu not found");
         eprintln!("       install it, or put qemu-system-x86_64 on PATH:");
@@ -122,7 +168,12 @@ fn run_qemu(image: &Path) {
 
     println!("[boot] starting qemu — ctrl-a x to quit\n");
 
-    let status = Command::new(qemu)
+    let mut command = Command::new(qemu);
+    if headless {
+        command.args(["-display", "none"]);
+    }
+
+    let status = command
         // Hardware acceleration, falling back to emulation. Worth ~8x on the
         // boot path: 40s of pure emulation drops to ~5s, which is the
         // difference between a usable edit-run loop and an unusable one.
