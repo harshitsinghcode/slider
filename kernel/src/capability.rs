@@ -34,6 +34,11 @@ pub enum Capability {
     FsRead(String),
     /// Write anything under this path prefix.
     FsWrite(String),
+    /// Send intents to exactly one agent, by name.
+    ///
+    /// Not "may use IPC". Being able to talk to *something* is not a
+    /// meaningful permission; being able to talk to `mail-triage` is.
+    Send(String),
     /// Call `infer()`, bounded by tokens. Enforced from M9.
     Infer { max_tokens: u64 },
     /// Reach exactly one host. Enforced when the bridge lands.
@@ -47,6 +52,10 @@ impl Capability {
 
     pub fn fs_write(prefix: &str) -> Capability {
         Capability::FsWrite(prefix.to_string())
+    }
+
+    pub fn send(agent: &str) -> Capability {
+        Capability::Send(agent.to_string())
     }
 
     fn authorizes(&self, path: &str, access: Access) -> bool {
@@ -63,6 +72,7 @@ impl fmt::Display for Capability {
         match self {
             Capability::FsRead(p) => write!(f, "fs.read:{p}"),
             Capability::FsWrite(p) => write!(f, "fs.write:{p}"),
+            Capability::Send(a) => write!(f, "send:{a}"),
             Capability::Infer { max_tokens } => write!(f, "infer:{max_tokens}tok"),
             Capability::Net(host) => write!(f, "net:{host}"),
         }
@@ -88,6 +98,13 @@ impl CapSet {
 
     pub fn allows(&self, path: &str, access: Access) -> bool {
         self.caps.iter().any(|c| c.authorizes(path, access))
+    }
+
+    /// Exact match, not a prefix. `mail` must not reach `mail-archive`.
+    pub fn may_send_to(&self, agent: &str) -> bool {
+        self.caps
+            .iter()
+            .any(|c| matches!(c, Capability::Send(target) if target == agent))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Capability> {

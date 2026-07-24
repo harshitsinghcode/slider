@@ -231,6 +231,8 @@ const SYS_LOG: u64 = 0;
 const SYS_READ: u64 = 1;
 const SYS_EXIT: u64 = 2;
 const SYS_WRITE: u64 = 3;
+const SYS_SEND: u64 = 4;
+const SYS_RECV: u64 = 5;
 
 /// Kill the running agent after a fault it caused.
 ///
@@ -299,6 +301,52 @@ extern "C" fn dispatch(a0: u64, a1: u64, a2: u64, a3: u64, _a4: u64, number: u64
             }
         }
 
+        SYS_SEND => {
+            let (Some(to), Some(payload)) = (user_str(a0, a1), user_bytes(a2, a3)) else {
+                return u64::MAX;
+            };
+            match crate::syscall::send(to, payload) {
+                Ok(()) => payload.len() as u64,
+                Err(e) => {
+                    serial_println!("  [ring3] send to {} -> {:?}", to, e);
+                    u64::MAX
+                }
+            }
+        }
+
+        // Blocks until something arrives.
+        //
+        // The wait is a halt loop, not a spin: the task marks itself Blocked,
+        // the scheduler stops selecting it, and the timer switches away. It
+        // burns no budget while waiting, which is the point — an agent should
+        // not pay for someone else being slow.
+        //
+        // Looping rather than returning after one wake, because being woken is
+        // not proof there is a message: a second reader could have taken it
+        // first.
+        SYS_RECV => {
+            let Some(buffer) = user_bytes(a0, a1) else {
+                return u64::MAX;
+            };
+
+            loop {
+                match crate::syscall::try_recv() {
+                    Ok(Some(intent)) => return copy_intent_out(&intent, a0, a1),
+                    Ok(None) => {}
+                    Err(_) => return u64::MAX,
+                }
+
+                // Nothing waiting. Park, and let the timer take the CPU away.
+                x86_64::instructions::interrupts::without_interrupts(|| {
+                    crate::sched::SCHEDULER.lock().block_current();
+                });
+                x86_64::instructions::interrupts::enable();
+                x86_64::instructions::hlt();
+
+                let _ = buffer;
+            }
+        }
+
         // Same shape as a fault kill: leave the runnable set, then halt until
         // the next tick switches away for good.
         SYS_EXIT => {
@@ -334,6 +382,36 @@ const USER_MIN: u64 = 0x10_0000;
 /// which is a denial of service — not an escape, but not acceptable either.
 fn user_str<'a>(ptr: u64, len: u64) -> Option<&'a str> {
     core::str::from_utf8(user_bytes(ptr, len)?).ok()
+}
+
+/// Hand a received intent to ring 3.
+///
+/// Framed as `[sender_len: u8][sender][payload]` so the agent learns who sent
+/// it. One buffer, one length — no second syscall to ask "and who was that?",
+/// which would let the answer change in between.
+fn copy_intent_out(intent: &crate::intent::Intent, ptr: u64, capacity: u64) -> u64 {
+    let sender = intent.from.as_bytes();
+    let total = 1 + sender.len() + intent.payload.len();
+
+    // Truncation would silently corrupt the frame, so refuse instead. The
+    // message is already gone from the inbox, which is a real flaw: a caller
+    // with an undersized buffer loses it. Fixing that needs peek-then-take.
+    if sender.len() > u8::MAX as usize || total as u64 > capacity {
+        return u64::MAX;
+    }
+
+    unsafe {
+        let dst = ptr as *mut u8;
+        dst.write(sender.len() as u8);
+        core::ptr::copy_nonoverlapping(sender.as_ptr(), dst.add(1), sender.len());
+        core::ptr::copy_nonoverlapping(
+            intent.payload.as_ptr(),
+            dst.add(1 + sender.len()),
+            intent.payload.len(),
+        );
+    }
+
+    total as u64
 }
 
 /// Borrow a byte range from user memory. Same caveat as `user_str`.

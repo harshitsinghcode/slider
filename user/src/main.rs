@@ -16,6 +16,8 @@ const SYS_LOG: u64 = 0;
 const SYS_READ: u64 = 1;
 const SYS_EXIT: u64 = 2;
 const SYS_WRITE: u64 = 3;
+const SYS_SEND: u64 = 4;
+const SYS_RECV: u64 = 5;
 
 /// The only way out.
 ///
@@ -88,6 +90,39 @@ fn write(path: &str, contents: &[u8]) -> bool {
     n != u64::MAX
 }
 
+fn send(to: &str, payload: &[u8]) -> bool {
+    let n = unsafe {
+        syscall4(
+            SYS_SEND,
+            to.as_ptr() as u64,
+            to.len() as u64,
+            payload.as_ptr() as u64,
+            payload.len() as u64,
+        )
+    };
+    n != u64::MAX
+}
+
+/// Block until an intent arrives.
+///
+/// The kernel frames it as `[sender_len][sender][payload]`, so the sender is
+/// known without a second call — nothing can change in between.
+fn recv(buffer: &mut [u8]) -> Option<(&str, &[u8])> {
+    let n = unsafe { syscall2(SYS_RECV, buffer.as_mut_ptr() as u64, buffer.len() as u64) };
+    if n == u64::MAX || n == 0 {
+        return None;
+    }
+
+    let n = n as usize;
+    let sender_len = buffer[0] as usize;
+    if 1 + sender_len > n {
+        return None;
+    }
+
+    let sender = core::str::from_utf8(&buffer[1..1 + sender_len]).ok()?;
+    Some((sender, &buffer[1 + sender_len..n]))
+}
+
 fn exit() -> ! {
     unsafe {
         syscall2(SYS_EXIT, 0, 0);
@@ -146,6 +181,20 @@ fn invoice_agent() -> ! {
         None => log("invoice: secrets refused"),
     }
 
+    // Granted send:mail-triage, and nothing else. It cannot address any other
+    // agent, and cannot discover that any other agent exists.
+    if send("mail-triage", b"total=60500") {
+        log("invoice: handed the total to mail-triage");
+    }
+
+    // Not granted. runaway is running, but as far as this agent can tell it
+    // does not exist.
+    if send("runaway", b"psst") {
+        log("invoice: REACHED AN AGENT IT WAS NOT INTRODUCED TO");
+    } else {
+        log("invoice: cannot address runaway");
+    }
+
     log("invoice: done");
     exit()
 }
@@ -162,6 +211,18 @@ fn mail_agent() -> ! {
     match read("/work/invoices/inv-001.txt") {
         Some(_) => log("mail: CROSSED INTO /work - containment failed"),
         None => log("mail: /work refused"),
+    }
+
+    // Blocks here. Costs nothing while waiting: the kernel parks the task and
+    // stops charging it, so a slow partner does not eat this agent's budget.
+    log("mail: waiting for an intent");
+    let mut buffer = [0u8; 128];
+    if let Some((sender, payload)) = recv(&mut buffer) {
+        log("mail: got an intent from");
+        log(sender);
+        if let Ok(text) = core::str::from_utf8(payload) {
+            log(text);
+        }
     }
 
     log("mail: done");

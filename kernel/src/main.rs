@@ -21,6 +21,7 @@ mod capability;
 mod console;
 mod elf;
 mod gdt;
+mod intent;
 mod interrupts;
 mod keyboard;
 mod memory;
@@ -167,7 +168,7 @@ fn draw_board() {
     // renders as '?'.
     screen_println!(
         DIM,
-        "  an agent-native operating system        v{}  -  M6",
+        "  an agent-native operating system        v{}  -  M7",
         env!("CARGO_PKG_VERSION")
     );
     screen_println!();
@@ -183,6 +184,7 @@ fn draw_board() {
             State::Finished => ("done", ACCENT),
             State::Running => ("running", WARN),
             State::Ready => ("ready", WARN),
+            State::Blocked => ("waiting", DIM),
         };
 
         screen_print!(FG, "  {:<14}", agent.name.as_str());
@@ -227,7 +229,8 @@ fn run_agents(
             400,
             CapSet::new()
                 .with(Capability::fs_read("/work/invoices"))
-                .with(Capability::fs_write("/work/out")),
+                .with(Capability::fs_write("/work/out"))
+                .with(Capability::send("mail-triage")),
         ),
         (
             "mail-triage",
@@ -286,8 +289,8 @@ fn run_agents(
     draw_board();
 
     serial_println!("");
-    serial_println!("[boot] M6 complete — every agent in ring 3, one address space each");
-    serial_println!("       next: M7 intent bus");
+    serial_println!("[boot] M7 complete — intent bus, capability-gated messaging");
+    serial_println!("       next: M8 the shell, in userspace");
     serial_println!("");
 
     // Interrupts stay on: the keyboard handler is the only thing still running.

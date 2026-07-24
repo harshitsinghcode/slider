@@ -43,6 +43,9 @@ fn alloc_stack(size: usize) -> (Vec<u8>, VirtAddr) {
 pub enum State {
     Ready,
     Running,
+    /// Waiting on an intent. Not runnable, so it burns no budget while idle —
+    /// an agent should not pay for waiting.
+    Blocked,
     /// Budget exhausted. Never scheduled again — the state itself is the kill.
     Exhausted,
     /// Reached somewhere it had no mapping for. Killed by the CPU rather than

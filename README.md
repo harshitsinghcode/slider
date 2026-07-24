@@ -19,9 +19,9 @@ SLIDER                                    today: ₹340 left
   >_ _
 ```
 
-**Status:** M6 — every agent is a real ELF binary running in ring 3, each in
-its own address space, preemptively scheduled under its own budget. Next: M7,
-the intent bus.
+**Status:** M7 — agents talk over a capability-gated intent bus. Every agent is
+a real ELF binary in ring 3, in its own address space, preemptively scheduled
+under its own budget. Next: M8, moving the shell into userspace.
 
 Agents live in [`user/`](user/src/main.rs): compiled separately, shipped beside
 the kernel as a ramdisk, parsed by the kernel's ELF loader. Data the kernel
@@ -56,6 +56,23 @@ reaches straight into the kernel heap with no syscall at all:
 `runaway`'s next line would have logged `STILL ALIVE - NOT CONTAINED`. It never
 ran. Note also that `invoice-sum` may write `/work/out` but not `/work/invoices`
 one directory across, and that no ELF segment is both writable and executable.
+
+Agents reach each other only where they were introduced. `invoice-sum` holds
+`send:mail-triage` and nothing else — `runaway` is running the whole time, and
+as far as this agent can tell it does not exist:
+
+```
+  [ring3] mail: waiting for an intent          <- blocked, burning no budget
+
+  [audit] invoice-sum   send  mail-triage      ok
+  [ring3] invoice: handed the total to mail-triage
+  [audit] invoice-sum   send  runaway          DENIED
+  [ring3] invoice: cannot address runaway
+
+  [ring3] mail: got an intent from
+  [ring3] invoice-sum
+  [ring3] total=60500
+```
 
 The board, drawn on the framebuffer from scheduler state:
 

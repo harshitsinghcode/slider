@@ -23,6 +23,9 @@ pub enum SysError {
     Denied,
     NotFound,
     NoTask,
+    /// The recipient's inbox is full. Backpressure, reported rather than
+    /// absorbed — a sender that outruns a reader should find out.
+    WouldBlock,
 }
 
 /// Read a file, if the calling task may.
@@ -93,6 +96,52 @@ pub fn write(path: &str, contents: &[u8]) -> Result<(), SysError> {
     VFS.lock().write(path, contents);
     audit(&task_name, "write", path, "ok");
     Ok(())
+}
+
+/// Send an intent to another agent by name.
+///
+/// A task with no `send` capability naming the target gets `Denied` whether or
+/// not that agent exists — same reasoning as `read`. Otherwise an agent could
+/// enumerate its neighbours by sending to guessed names and watching which
+/// answer came back.
+pub fn send(to: &str, payload: &[u8]) -> Result<(), SysError> {
+    let (task_name, allowed) = with_current(|name, caps| (name, caps.may_send_to(to)))?;
+
+    if !allowed {
+        audit(&task_name, "send", to, "DENIED");
+        return Err(SysError::Denied);
+    }
+
+    let result = crate::intent::BUS
+        .lock()
+        .deliver(&task_name, to, payload.to_vec());
+
+    match result {
+        Ok(()) => {
+            // Waking here rather than inside the bus keeps the bus ignorant of
+            // scheduling, and the scheduler ignorant of message contents.
+            crate::sched::SCHEDULER.lock().unblock(to);
+            audit(&task_name, "send", to, "ok");
+            Ok(())
+        }
+        Err(crate::intent::DeliverError::InboxFull) => {
+            audit(&task_name, "send", to, "inbox full");
+            Err(SysError::WouldBlock)
+        }
+        Err(crate::intent::DeliverError::NoSuchAgent) => {
+            audit(&task_name, "send", to, "DENIED");
+            Err(SysError::Denied)
+        }
+    }
+}
+
+/// Take one intent from this task's inbox, if any.
+///
+/// Non-blocking. The blocking wait lives in the syscall dispatcher, because
+/// blocking means touching the scheduler and that is not this layer's job.
+pub fn try_recv() -> Result<Option<crate::intent::Intent>, SysError> {
+    let (task_name, _) = with_current(|name, _| (name, ()))?;
+    Ok(crate::intent::BUS.lock().take(&task_name))
 }
 
 /// Resolve the running task and hand its name and capabilities to `f`.

@@ -113,6 +113,10 @@ impl Scheduler {
             budget_ticks,
             describe(&caps)
         );
+        // Give it an address on the bus. Without this it could send but never
+        // be sent to.
+        crate::intent::BUS.lock().register(name);
+
         self.tasks.push(Task::user(
             id,
             name,
@@ -204,6 +208,23 @@ impl Scheduler {
     pub fn finish_current(&mut self) {
         if self.current != 0 {
             self.tasks[self.current].state = State::Finished;
+        }
+    }
+
+    /// Park the running task until an intent arrives for it.
+    pub fn block_current(&mut self) {
+        if self.current != 0 {
+            self.tasks[self.current].state = State::Blocked;
+        }
+    }
+
+    /// Wake an agent waiting on its inbox. Silent no-op if it was not waiting,
+    /// which is the common case — most sends land while the reader is busy.
+    pub fn unblock(&mut self, name: &str) {
+        for task in &mut self.tasks {
+            if task.name == name && task.state == State::Blocked {
+                task.state = State::Ready;
+            }
         }
     }
 
