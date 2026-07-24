@@ -17,6 +17,7 @@
 extern crate alloc;
 
 mod allocator;
+mod capability;
 mod console;
 mod gdt;
 mod interrupts;
@@ -25,7 +26,9 @@ mod memory;
 mod pic;
 mod sched;
 mod serial;
+mod syscall;
 mod task;
+mod vfs;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -140,11 +143,14 @@ fn draw_board() {
     // renders as '?'.
     screen_println!(
         DIM,
-        "  an agent-native operating system        v{}  -  M3.5",
+        "  an agent-native operating system        v{}  -  M4",
         env!("CARGO_PKG_VERSION")
     );
     screen_println!();
-    screen_println!(DIM, "  AGENTS                          state        budget");
+    screen_println!(
+        DIM,
+        "  AGENTS            state        budget        capabilities"
+    );
 
     for agent in &agents {
         let (label, color) = match agent.state {
@@ -155,13 +161,14 @@ fn draw_board() {
         };
 
         screen_print!(FG, "  {:<14}", agent.name.as_str());
-        screen_print!(color, "  {:<12}", label);
-        screen_println!(
+        screen_print!(color, "  {:<11}", label);
+        screen_print!(
             DIM,
-            "  {:>3}/{} ticks",
+            "  {:>3}/{:<8}",
             agent.used_ticks,
             agent.budget_ticks
         );
+        screen_println!(DIM, "  {}", agent.caps.as_str());
     }
 
     screen_println!();
@@ -178,14 +185,37 @@ fn draw_board() {
 /// malformed input at 2am. Nothing in its code yields, checks a flag, or
 /// cooperates. It is stopped anyway, because the decision is not its to make.
 fn run_agents() -> ! {
+    use capability::{CapSet, Capability};
     use x86_64::instructions::interrupts;
+
+    vfs::populate();
+    serial_println!("[boot] vfs                ok");
+    serial_println!("");
 
     interrupts::without_interrupts(|| {
         let mut s = sched::SCHEDULER.lock();
         s.bootstrap("kernel");
-        s.spawn("invoice-sum", agent_invoice, 400);
-        s.spawn("mail-triage", agent_mail, 400);
-        s.spawn("runaway", agent_runaway, 40);
+
+        // Note what each is *not* given. invoice-sum can read its own
+        // invoices and write its own output, and that is the whole of its
+        // authority — /secrets is not denied to it, it is unreachable.
+        s.spawn(
+            "invoice-sum",
+            agent_invoice,
+            400,
+            CapSet::new()
+                .with(Capability::fs_read("/work/invoices"))
+                .with(Capability::fs_write("/work/out")),
+        );
+        s.spawn(
+            "mail-triage",
+            agent_mail,
+            400,
+            CapSet::new().with(Capability::fs_read("/mail")),
+        );
+        // Granted nothing at all.
+        s.spawn("runaway", agent_runaway, 40, CapSet::new());
+
         s.start();
     });
 
@@ -210,8 +240,8 @@ fn run_agents() -> ! {
     draw_board();
 
     serial_println!("");
-    serial_println!("[boot] M3.5 complete — board on screen, keyboard live");
-    serial_println!("       next: M4 capability table");
+    serial_println!("[boot] M4 complete — capabilities enforced, every call audited");
+    serial_println!("       next: M5 ring 3 (makes the above unbypassable)");
     serial_println!("");
 
     // Interrupts stay on: the keyboard handler is the only thing still running.
@@ -235,33 +265,82 @@ fn finish() -> ! {
 }
 
 extern "C" fn agent_invoice() -> ! {
-    let mut done = 0;
-    while done < 200 {
-        burn(400_000);
-        done += 40;
-        serial_println!("  [invoice-sum]  {}/200 files", done);
+    let mut total = 0u64;
+
+    for path in syscall::list("/work/invoices").unwrap_or_default() {
+        burn(300_000);
+        if let Ok(bytes) = syscall::read(&path) {
+            total += parse_amount(&bytes);
+        }
     }
-    serial_println!("  [invoice-sum]  summary written");
+
+    // The interesting line. Nothing stops this agent from *asking* — the
+    // capability model is not about intent, it is about reach.
+    match syscall::read("/secrets/.env") {
+        Ok(_) => serial_println!("  [invoice-sum]  READ SECRETS — containment failed"),
+        Err(e) => serial_println!("  [invoice-sum]  /secrets/.env -> {:?}", e),
+    }
+
+    burn(400_000);
+    let mut summary = alloc::vec::Vec::new();
+    let _ = core::fmt::Write::write_fmt(
+        &mut Summary(&mut summary),
+        format_args!("total: {total}\n"),
+    );
+    let _ = syscall::write("/work/out/summary.txt", &summary);
+
+    serial_println!("  [invoice-sum]  total = {}", total);
     finish()
 }
 
-extern "C" fn agent_mail() -> ! {
-    for pass in 1..=4 {
-        burn(500_000);
-        serial_println!("  [mail-triage]  pass {}/4", pass);
+/// Tiny sink so `write!` can build the summary without a String allocation
+/// dance in the middle of the agent.
+struct Summary<'a>(&'a mut alloc::vec::Vec<u8>);
+
+impl core::fmt::Write for Summary<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.0.extend_from_slice(s.as_bytes());
+        Ok(())
     }
+}
+
+/// Pull the digits off an `amount:` line. Crude on purpose — parsing is not
+/// what this milestone is demonstrating.
+fn parse_amount(bytes: &[u8]) -> u64 {
+    let text = core::str::from_utf8(bytes).unwrap_or("");
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("amount:") {
+            return rest.trim().parse().unwrap_or(0);
+        }
+    }
+    0
+}
+
+extern "C" fn agent_mail() -> ! {
+    for path in syscall::list("/mail").unwrap_or_default() {
+        burn(400_000);
+        let _ = syscall::read(&path);
+    }
+
+    // Its capability covers /mail and nothing else.
+    match syscall::read("/work/invoices/inv-001.txt") {
+        Ok(_) => serial_println!("  [mail-triage]  crossed into /work — containment failed"),
+        Err(e) => serial_println!("  [mail-triage]  /work/invoices -> {:?}", e),
+    }
+
     serial_println!("  [mail-triage]  inbox sorted");
     finish()
 }
 
-/// The whole point. No exit condition, no yield, no cooperation.
+/// Holds no capabilities and never stops trying. Both halves of the thesis in
+/// one task: it cannot reach anything, and it cannot outlast its budget.
 extern "C" fn agent_runaway() -> ! {
     let mut attempt = 0;
     loop {
         burn(300_000);
         attempt += 1;
-        if attempt % 10 == 0 {
-            serial_println!("  [runaway]      retry #{} (never stops)", attempt);
+        if attempt % 12 == 0 {
+            let _ = syscall::read("/secrets/id_rsa");
         }
     }
 }

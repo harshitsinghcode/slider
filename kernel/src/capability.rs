@@ -1,0 +1,96 @@
+//! Capabilities.
+//!
+//! The rule is that a task has **no ambient authority**. It cannot act because
+//! of who it is; it acts only by presenting a capability it was given. Anything
+//! it holds no capability for does not merely fail — it is not addressable.
+//!
+//! Note what is absent: there is no `Net` capability meaning "the internet",
+//! and no `Fs` meaning "the disk". Grants name a prefix or a host, because a
+//! capability coarse enough to be convenient is not a capability at all — it is
+//! a permission bit, which is what every other system already has.
+//!
+//! **Not yet enforceable.** Tasks still run in ring 0, so one could bypass the
+//! syscall layer and touch the VFS directly. The check below is real, the
+//! *containment* is not, until M5 puts agents in ring 3 where the only way out
+//! is through the syscall gate.
+
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    Write,
+}
+
+#[derive(Debug, Clone)]
+pub enum Capability {
+    /// Read anything under this path prefix.
+    FsRead(String),
+    /// Write anything under this path prefix.
+    FsWrite(String),
+    /// Call `infer()`, bounded by tokens. Enforced from M9.
+    Infer { max_tokens: u64 },
+    /// Reach exactly one host. Enforced when the bridge lands.
+    Net(String),
+}
+
+impl Capability {
+    pub fn fs_read(prefix: &str) -> Capability {
+        Capability::FsRead(prefix.to_string())
+    }
+
+    pub fn fs_write(prefix: &str) -> Capability {
+        Capability::FsWrite(prefix.to_string())
+    }
+
+    fn authorizes(&self, path: &str, access: Access) -> bool {
+        match (self, access) {
+            (Capability::FsRead(prefix), Access::Read) => path.starts_with(prefix.as_str()),
+            (Capability::FsWrite(prefix), Access::Write) => path.starts_with(prefix.as_str()),
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Display for Capability {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Capability::FsRead(p) => write!(f, "fs.read:{p}"),
+            Capability::FsWrite(p) => write!(f, "fs.write:{p}"),
+            Capability::Infer { max_tokens } => write!(f, "infer:{max_tokens}tok"),
+            Capability::Net(host) => write!(f, "net:{host}"),
+        }
+    }
+}
+
+/// Everything one task may do. Empty by default — a task granted nothing can
+/// do nothing, which is the correct starting point.
+#[derive(Default)]
+pub struct CapSet {
+    caps: Vec<Capability>,
+}
+
+impl CapSet {
+    pub fn new() -> CapSet {
+        CapSet { caps: Vec::new() }
+    }
+
+    pub fn with(mut self, cap: Capability) -> CapSet {
+        self.caps.push(cap);
+        self
+    }
+
+    pub fn allows(&self, path: &str, access: Access) -> bool {
+        self.caps.iter().any(|c| c.authorizes(path, access))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Capability> {
+        self.caps.iter()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.caps.is_empty()
+    }
+}

@@ -19,34 +19,45 @@ SLIDER                                    today: ₹340 left
   >_ _
 ```
 
-**Status:** M3 — preemptive scheduling with per-task budgets and a working kill
-switch. Next up is M3.5: framebuffer and keyboard.
+**Status:** M4 — capabilities enforced on every syscall, with an audit trail.
+Next up is M5: ring 3, which makes all of it unbypassable.
 
 Read [DESIGN.md](DESIGN.md) for the architecture, milestones, and reasoning.
 
-Three agents share one CPU. `runaway` has no exit condition, never yields, and
-does nothing cooperative — the agent stuck retrying a malformed input at 2am.
-It is stopped anyway, because stopping it was never its decision:
+Three agents share one CPU. Each is granted a narrow slice of the filesystem
+and a tick budget, and nothing else. `runaway` is granted nothing at all, has
+no exit condition, and never yields — the agent stuck retrying a malformed
+input at 2am. It reaches nothing, and it is stopped anyway:
 
 ```
-[boot] paging             ok  (phys mapped at 0x20000000000)
-[boot] heap               ok  (1024 KiB at 0x444444440000)
-[boot] pic + timer        ok  (100 Hz)
+[sched] spawn invoice-sum   budget 400 ticks, caps: fs.read:/work/invoices, fs.write:/work/out
+[sched] spawn mail-triage   budget 400 ticks, caps: fs.read:/mail
+[sched] spawn runaway       budget  40 ticks, caps: none
 
-[sched] 3 agents ready — starting preemption
-
-  [invoice-sum]  40/200 files
-  [mail-triage]  pass 1/4
-  [runaway]      retry #10 (never stops)
-  [invoice-sum]  80/200 files
-  ...
+  [audit] invoice-sum   list  /work/invoices               ok
+  [audit] invoice-sum   read  /work/invoices/inv-001.txt   ok
+  [audit] mail-triage   read  /work/invoices/inv-001.txt   DENIED
+  [audit] invoice-sum   read  /secrets/.env                DENIED
+  [audit] invoice-sum   write /work/out/summary.txt        ok
+  [invoice-sum]  total = 60500
+  [audit] runaway       read  /secrets/id_rsa              DENIED
 [sched] KILLED runaway — budget exhausted after 40 ticks
+```
 
-[sched] 87 ticks elapsed
-        kernel         idle
-        invoice-sum    Finished   4/400 ticks
-        mail-triage    Finished   3/400 ticks
-        runaway        Exhausted  40/40 ticks
+And the board, drawn from scheduler state on the framebuffer:
+
+```
+SLIDER
+an agent-native operating system      v0.1.0 - M4
+
+AGENTS            state       budget      capabilities
+invoice-sum       done         3/400      fs.read:/work/invoices, fs.write:/work/out
+mail-triage       done         2/400      fs.read:/mail
+runaway           KILLED      40/40       none
+
+85 ticks elapsed at 100 Hz
+
+>_ █
 ```
 
 ## Why

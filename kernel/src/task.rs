@@ -15,6 +15,7 @@
 //! interrupts at will, which makes the budget defeatable in principle. M5 fixes
 //! this by construction: ring 3 cannot touch the interrupt flag.
 
+use crate::capability::CapSet;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -44,6 +45,8 @@ pub struct Task {
     _stack: Vec<u8>,
     pub budget_ticks: u64,
     pub used_ticks: u64,
+    /// Everything this task may do. Empty means it can do nothing.
+    pub caps: CapSet,
 }
 
 impl Task {
@@ -54,7 +57,13 @@ impl Task {
     /// exactly what the switch expects to pop: six callee-saved registers and
     /// a return address. Returning into `entry` is indistinguishable from
     /// resuming a task that was interrupted there.
-    pub fn new(id: usize, name: &str, entry: extern "C" fn() -> !, budget_ticks: u64) -> Task {
+    pub fn new(
+        id: usize,
+        name: &str,
+        entry: extern "C" fn() -> !,
+        budget_ticks: u64,
+        caps: CapSet,
+    ) -> Task {
         let mut stack = vec![0u8; STACK_SIZE];
 
         let stack_pointer = unsafe {
@@ -88,6 +97,7 @@ impl Task {
             _stack: stack,
             budget_ticks,
             used_ticks: 0,
+            caps,
         }
     }
 
@@ -104,6 +114,7 @@ impl Task {
             _stack: Vec::new(),
             budget_ticks: u64::MAX,
             used_ticks: 0,
+            caps: CapSet::new(),
         }
     }
 

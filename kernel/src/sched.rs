@@ -8,11 +8,29 @@
 //! in a task's control affects the answer: the decision happens inside a timer
 //! interrupt the task cannot mask, using a counter it cannot reach.
 
+use crate::capability::CapSet;
 use crate::serial_println;
 use crate::task::{State, Task};
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write;
 use spin::Mutex;
+
+/// Render a capability set for the spawn log. What an agent was granted is
+/// only meaningful if it is stated at the moment of granting.
+fn describe(caps: &CapSet) -> String {
+    if caps.is_empty() {
+        return String::from("none");
+    }
+    let mut out = String::new();
+    for (i, cap) in caps.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{cap}");
+    }
+    out
+}
 
 /// A task as the board sees it.
 pub struct TaskView {
@@ -20,6 +38,9 @@ pub struct TaskView {
     pub state: State,
     pub used_ticks: u64,
     pub budget_ticks: u64,
+    /// Rendered rather than borrowed, so the board never holds the scheduler
+    /// lock while drawing.
+    pub caps: String,
 }
 
 pub static SCHEDULER: Mutex<Scheduler> = Mutex::new(Scheduler::new());
@@ -56,10 +77,28 @@ impl Scheduler {
         self.current = 0;
     }
 
-    pub fn spawn(&mut self, name: &str, entry: extern "C" fn() -> !, budget_ticks: u64) -> usize {
+    pub fn spawn(
+        &mut self,
+        name: &str,
+        entry: extern "C" fn() -> !,
+        budget_ticks: u64,
+        caps: CapSet,
+    ) -> usize {
         let id = self.tasks.len();
-        self.tasks.push(Task::new(id, name, entry, budget_ticks));
+        serial_println!(
+            "[sched] spawn {:<13} budget {} ticks, caps: {}",
+            name,
+            budget_ticks,
+            describe(&caps)
+        );
+        self.tasks
+            .push(Task::new(id, name, entry, budget_ticks, caps));
         id
+    }
+
+    /// The task currently on the CPU. `None` before the scheduler starts.
+    pub fn current_task(&self) -> Option<&Task> {
+        self.tasks.get(self.current)
     }
 
     pub fn start(&mut self) {
@@ -163,6 +202,7 @@ impl Scheduler {
                 state: t.state,
                 used_ticks: t.used_ticks,
                 budget_ticks: t.budget_ticks,
+                caps: describe(&t.caps),
             })
             .collect()
     }
