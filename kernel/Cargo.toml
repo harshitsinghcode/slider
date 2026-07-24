@@ -17,4 +17,7 @@ spin = "0.9"
 # Heap allocator. A free list is the right shape for now: agents will each get
 # their own region later, so global-heap throughput is not the bottleneck.
 linked_list_allocator = "0.10"
+# Legacy 8259 PIC. Enough to get a timer tick, which is all preemption needs.
+# APIC becomes necessary only for multicore, which is far out of scope.
+pic8259 = "0.11"
 lazy_static = { version = "1.5", features = ["spin_no_std"] }

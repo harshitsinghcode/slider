@@ -20,7 +20,10 @@ mod allocator;
 mod gdt;
 mod interrupts;
 mod memory;
+mod pic;
+mod sched;
 mod serial;
+mod task;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -89,12 +92,101 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     exercise_heap();
 
+    pic::init();
+    serial_println!("[boot] pic + timer        ok  ({} Hz)", pic::TICK_HZ);
+
+    run_agents()
+}
+
+/// Three agents on one CPU, to show the thing Slider is actually for.
+///
+/// `runaway` never stops on its own — it is the agent stuck retrying a
+/// malformed input at 2am. Nothing in its code yields, checks a flag, or
+/// cooperates. It is stopped anyway, because the decision is not its to make.
+fn run_agents() -> ! {
+    use x86_64::instructions::interrupts;
+
+    interrupts::without_interrupts(|| {
+        let mut s = sched::SCHEDULER.lock();
+        s.bootstrap("kernel");
+        s.spawn("invoice-sum", agent_invoice, 400);
+        s.spawn("mail-triage", agent_mail, 400);
+        s.spawn("runaway", agent_runaway, 40);
+        s.start();
+    });
+
     serial_println!("");
-    serial_println!("[boot] M2 complete — idle");
-    serial_println!("       next: M3 scheduler");
+    serial_println!("[sched] 3 agents ready — starting preemption");
+    serial_println!("");
+
+    // Nothing happens until this line: the timer is the only thing that can
+    // take the CPU away from a task.
+    interrupts::enable();
+
+    loop {
+        let done = interrupts::without_interrupts(|| sched::SCHEDULER.lock().all_done());
+        if done {
+            break;
+        }
+        x86_64::instructions::hlt();
+    }
+
+    interrupts::without_interrupts(|| sched::SCHEDULER.lock().report());
+
+    serial_println!("");
+    serial_println!("[boot] M3 complete — idle");
+    serial_println!("       next: M3.5 framebuffer + keyboard");
     serial_println!("");
 
     hlt_loop()
+}
+
+/// Spin for a while. `black_box` stops the optimiser from noticing the loop is
+/// pointless and deleting it.
+fn burn(rounds: u64) {
+    for i in 0..rounds {
+        core::hint::black_box(i);
+    }
+}
+
+/// Mark this task done and idle until the scheduler moves on.
+fn finish() -> ! {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        sched::SCHEDULER.lock().finish_current();
+    });
+    hlt_loop()
+}
+
+extern "C" fn agent_invoice() -> ! {
+    let mut done = 0;
+    while done < 200 {
+        burn(400_000);
+        done += 40;
+        serial_println!("  [invoice-sum]  {}/200 files", done);
+    }
+    serial_println!("  [invoice-sum]  summary written");
+    finish()
+}
+
+extern "C" fn agent_mail() -> ! {
+    for pass in 1..=4 {
+        burn(500_000);
+        serial_println!("  [mail-triage]  pass {}/4", pass);
+    }
+    serial_println!("  [mail-triage]  inbox sorted");
+    finish()
+}
+
+/// The whole point. No exit condition, no yield, no cooperation.
+extern "C" fn agent_runaway() -> ! {
+    let mut attempt = 0;
+    loop {
+        burn(300_000);
+        attempt += 1;
+        if attempt % 10 == 0 {
+            serial_println!("  [runaway]      retry #{} (never stops)", attempt);
+        }
+    }
 }
 
 /// Prove the heap works before anything depends on it. A scheduler that fails

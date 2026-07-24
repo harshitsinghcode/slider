@@ -19,23 +19,34 @@ SLIDER                                    today: ₹340 left
   >_ _
 ```
 
-**Status:** M1 — boots in QEMU with serial logging, GDT/TSS, IDT and a panic
-handler. Next up is M2: paging and a heap.
+**Status:** M3 — preemptive scheduling with per-task budgets and a working kill
+switch. Next up is M3.5: framebuffer and keyboard.
 
 Read [DESIGN.md](DESIGN.md) for the architecture, milestones, and reasoning.
 
+Three agents share one CPU. `runaway` has no exit condition, never yields, and
+does nothing cooperative — the agent stuck retrying a malformed input at 2am.
+It is stopped anyway, because stopping it was never its decision:
+
 ```
-   ▄▄▄  SLIDER
-         an agent-native operating system
-         v0.1.0  ·  M1
+[boot] paging             ok  (phys mapped at 0x20000000000)
+[boot] heap               ok  (1024 KiB at 0x444444440000)
+[boot] pic + timer        ok  (100 Hz)
 
-[boot] gdt + tss          ok
-[boot] idt                ok
-[boot] trap roundtrip     ok
-[boot] memory             248 MiB usable in 3 regions
-[boot] framebuffer        1280x720  Bgr  24 bpp
+[sched] 3 agents ready — starting preemption
 
-[boot] M1 complete — idle
+  [invoice-sum]  40/200 files
+  [mail-triage]  pass 1/4
+  [runaway]      retry #10 (never stops)
+  [invoice-sum]  80/200 files
+  ...
+[sched] KILLED runaway — budget exhausted after 40 ticks
+
+[sched] 87 ticks elapsed
+        kernel         idle
+        invoice-sum    Finished   4/400 ticks
+        mail-triage    Finished   3/400 ticks
+        runaway        Exhausted  40/40 ticks
 ```
 
 ## Why
