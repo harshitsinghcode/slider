@@ -19,27 +19,43 @@ SLIDER                                    today: ₹340 left
   >_ _
 ```
 
-**Status:** M9 — agents can think. `infer()` is a syscall gated by a token
-budget the kernel meters, carried to a host bridge over a second serial port.
-The shell renders the board in ring 3; the kernel draws nothing. Next: M10,
-freeze and resume across a reboot.
+**Status:** M10 — the last milestone. An agent checkpoints its progress and its
+budget, the machine is powered off mid-job, and on the next boot the agent comes
+back where it left off. This is the thing Linux does not give you for free, and
+the reason the whole kernel exists.
 
-An agent with an `infer` capability and a 2000-token budget asks the model to
-summarise its work; one without the capability is refused. The kernel meters
-the spend and would stop the agent if it ran over, exactly as it stops one that
-runs out of CPU:
+Two runs of the same image. The first is killed partway; the second resumes:
 
 ```
-  [audit] mail-triage   infer -                            DENIED (no infer capability)
-  [ring3] mail: infer refused (no capability)
+RUN 1  (fresh boot, then power cut at 60/200)
+  [ring3] batch: starting fresh
+  [ring3] batch: 20/200 (checkpointed)
+  [ring3] batch: 40/200 (checkpointed)
+  [ring3] batch: 60/200 (checkpointed)
+  ── power off ──
 
-  [audit] invoice-sum   infer  25 tok  (25/2000 used)
+RUN 2  (next boot)
+  [boot] restored batch       3 ticks, 0 tokens, 4 app bytes
+  [ring3] batch: resumed from a checkpoint
+  [ring3] batch: 80/200 (checkpointed)
+  ...
+  [ring3] batch: 200/200 (checkpointed)
+  [ring3] batch: complete
+```
+
+The agent did not restart. It continued from 60, and it came back carrying the
+CPU budget it had already spent — the kernel persisted that alongside the
+agent's own progress bytes, keyed by agent, through the [host bridge](bridge/).
+Checkpointing is a capability (`persist`); an agent without it cannot save.
+
+Everything earlier still holds under it:
+
+```
+  [audit] invoice-sum   infer  25 tok  (25/2000 used)   # thinks, metered
   [ring3] invoice: model replied
-  [ring3] Two invoices totalling 60500; nothing outstanding.
+  [audit] mail-triage   infer -   DENIED (no infer capability)   # cannot think
+  [sched] KILLED runaway — faulted outside its address space     # cannot escape
 ```
-
-The model runs on the [host bridge](bridge/), never in the kernel — Ollama or a
-mock locally, Bedrock for real runs. The kernel cannot tell which answered.
 
 The shell holds `ui.framebuffer` and `observe` and nothing else — it cannot
 read a file, spawn an agent, or reach the network. If it panics it takes the

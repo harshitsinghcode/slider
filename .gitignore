@@ -26,6 +26,9 @@ venv/
 *.env
 !.env.example
 
+# Agent checkpoints — per-run state, not source.
+bridge/snapshots/
+
 # Editor / OS
 .vscode/
 .idea/

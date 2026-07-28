@@ -192,7 +192,7 @@ fn run_agents(
     // Note what each agent is *not* given. invoice-sum can read its invoices
     // and write its output, and that is the whole of its authority — /secrets
     // is not denied to it, it is unreachable. runaway is granted nothing.
-    let specs: [(&str, u64, u64, CapSet); 3] = [
+    let specs: [(&str, u64, u64, CapSet); 4] = [
         (
             "invoice-sum",
             0,
@@ -210,6 +210,10 @@ fn run_agents(
             CapSet::new().with(Capability::fs_read("/mail")),
         ),
         ("runaway", 2, 40, CapSet::new()),
+        // The reboot demo. A long tick budget, because it is meant to be stopped
+        // by the machine going down, not by running out of CPU. `persist` lets
+        // it checkpoint and come back.
+        ("batch", 4, 100_000, CapSet::new().with(Capability::persist())),
     ];
 
     for (name, role, budget, caps) in specs {
@@ -218,20 +222,40 @@ fn run_agents(
             let mut mapper = space.mapper();
             userspace::load_program(image, &mut mapper, frame_allocator, physical_memory_offset)
         };
+        let persistent = caps.has(&Capability::Persist);
         interrupts::without_interrupts(move || {
             sched::SCHEDULER
                 .lock()
                 .spawn_user(name, space, entry, stack, role, budget, caps)
         });
+
+        // Restore before the scheduler starts, so a resumed agent is already
+        // carrying its old budget the first time it runs. Only persist-capable
+        // agents touch the bridge here, so a normal boot without one pays no
+        // per-agent timeout.
+        if persistent {
+            if let Some((ticks, tokens, blob)) = syscall::load_checkpoint(name) {
+                serial_println!(
+                    "[boot] restored {}       {} ticks, {} tokens, {} app bytes",
+                    name,
+                    ticks,
+                    tokens,
+                    blob.len()
+                );
+                interrupts::without_interrupts(|| {
+                    sched::SCHEDULER.lock().restore_into(name, ticks, tokens, blob)
+                });
+            }
+        }
     }
 
     interrupts::without_interrupts(|| sched::SCHEDULER.lock().start());
 
     serial_println!("");
-    serial_println!("[boot] M9 complete — infer() over the host bridge, tokens metered");
-    serial_println!("       next: M10 freeze / resume across reboot");
+    serial_println!("[boot] M10 complete — agents resume across reboot, budget and all");
+    serial_println!("       the roadmap in DESIGN.md is done");
     serial_println!("");
-    serial_println!("[sched] shell + 3 agents running — preemption on");
+    serial_println!("[sched] shell + agents running — preemption on");
     serial_println!("");
 
     // Nothing runs until this line: the timer is the only thing that can take

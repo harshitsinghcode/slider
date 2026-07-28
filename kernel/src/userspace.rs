@@ -313,6 +313,8 @@ const SYS_OBSERVE: u64 = 6;
 const SYS_FB_MAP: u64 = 7;
 const SYS_KEY: u64 = 8;
 const SYS_INFER: u64 = 9;
+const SYS_CHECKPOINT: u64 = 10;
+const SYS_RESTORE: u64 = 11;
 
 /// Bytes per agent record handed to `observe`. Both sides know this layout by
 /// hand — the kernel and the shell are separate crates with no shared type.
@@ -497,6 +499,37 @@ extern "C" fn dispatch(a0: u64, a1: u64, a2: u64, a3: u64, _a4: u64, number: u64
                     let n = bytes.len().min(out_cap);
                     unsafe {
                         core::ptr::copy_nonoverlapping(bytes.as_ptr(), out_ptr, n);
+                    }
+                    n as u64
+                }
+                Err(_) => u64::MAX,
+            }
+        }
+
+        // Persist the agent's progress plus the budget the kernel metered, so a
+        // resumed agent continues rather than restarts. Returns bytes saved, or
+        // u64::MAX on denial or a missing bridge.
+        SYS_CHECKPOINT => {
+            let Some(app) = user_bytes(a0, a1) else {
+                return u64::MAX;
+            };
+            match crate::syscall::checkpoint(app) {
+                Ok(()) => a1,
+                Err(_) => u64::MAX,
+            }
+        }
+
+        // Return the app half of a restored checkpoint into the caller's
+        // buffer, or 0 bytes on a first run.
+        SYS_RESTORE => {
+            if user_bytes(a0, a1).is_none() {
+                return u64::MAX;
+            }
+            match crate::syscall::restore() {
+                Ok(blob) => {
+                    let n = blob.len().min(a1 as usize);
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(blob.as_ptr(), a0 as *mut u8, n);
                     }
                     n as u64
                 }

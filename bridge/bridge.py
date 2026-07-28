@@ -114,37 +114,64 @@ def _wire_unescape(s: str) -> str:
     return "".join(out)
 
 
+# Checkpoints live here, one file per agent. On the host, so they survive the
+# guest rebooting — which is the entire point. A real Slider would keep these on
+# its own disk once it has a driver; until then the host holds them, exactly the
+# bridge-first pattern the rest of the system uses.
+SNAPSHOT_DIR = config_module.BRIDGE_DIR / "snapshots"
+
+
+def _snapshot_path(agent: str):
+    # Keep the filename to a safe subset — the agent name comes from the kernel,
+    # but defence in depth costs nothing.
+    safe = "".join(c for c in agent if c.isalnum() or c in "-_")
+    return SNAPSHOT_DIR / f"{safe or 'unnamed'}.ckpt"
+
+
 def handle_wire(line: str, backend) -> str:
     """One tab-framed request from the kernel, one tab-framed reply.
 
-    This is the framing the kernel actually speaks over COM2 — the kernel has
-    no JSON parser, and should not grow one. The bridge translates between this
-    and whatever the backend wants.
+    The kernel has no JSON parser and should not grow one, so the serial hop is
+    a minimal line protocol. The bridge translates to whatever a backend or the
+    filesystem wants.
 
-        request:   I \\t agent \\t token_budget \\t prompt
-        reply:     O \\t tokens \\t text      (ok)
-                   E \\t message              (error)
+        infer:     I \\t agent \\t token_budget \\t prompt   ->  O \\t tokens \\t text
+        save:      S \\t agent \\t value                      ->  O
+        load:      L \\t agent                               ->  D \\t value  (or  D)
+        error:                                               ->  E \\t message
     """
     parts = line.split("\t")
-    if len(parts) != 4 or parts[0] != "I":
-        return "E\t" + _wire_escape("malformed request")
+    op = parts[0] if parts else ""
 
-    _, agent, budget_str, prompt = parts
-    try:
-        budget = int(budget_str)
-    except ValueError:
-        budget = None
+    if op == "I" and len(parts) == 4:
+        _, agent, budget_str, prompt = parts
+        try:
+            budget = int(budget_str)
+        except ValueError:
+            budget = None
+        response = handle(
+            {"op": "infer", "agent": agent, "prompt": _wire_unescape(prompt),
+             "token_budget": budget},
+            backend,
+        )
+        if not response["ok"]:
+            return "E\t" + _wire_escape(response["error"])
+        return f"O\t{response['tokens']['total']}\t" + _wire_escape(response["text"])
 
-    response = handle(
-        {"op": "infer", "agent": agent, "prompt": _wire_unescape(prompt),
-         "token_budget": budget},
-        backend,
-    )
+    if op == "S" and len(parts) == 3:
+        _, agent, value = parts
+        SNAPSHOT_DIR.mkdir(exist_ok=True)
+        _snapshot_path(agent).write_text(_wire_unescape(value), encoding="utf-8")
+        return "O"
 
-    if not response["ok"]:
-        return "E\t" + _wire_escape(response["error"])
+    if op == "L" and len(parts) == 2:
+        _, agent = parts
+        path = _snapshot_path(agent)
+        if path.exists():
+            return "D\t" + _wire_escape(path.read_text(encoding="utf-8"))
+        return "D"
 
-    return f"O\t{response['tokens']['total']}\t" + _wire_escape(response["text"])
+    return "E\t" + _wire_escape("malformed request")
 
 
 def serve_wire(backend, sock: socket.socket) -> None:

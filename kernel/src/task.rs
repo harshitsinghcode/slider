@@ -80,6 +80,9 @@ pub struct Task {
     /// agent A's half-finished syscall.
     pub kernel_stack_top: VirtAddr,
     _kernel_stack: Vec<u8>,
+    /// The app half of a checkpoint restored at spawn, waiting to be handed to
+    /// the agent when it calls restore. `None` on a first run.
+    pub restored_blob: Option<Vec<u8>>,
 }
 
 impl Task {
@@ -142,6 +145,7 @@ impl Task {
             address_space: Some(address_space),
             kernel_stack_top,
             _kernel_stack: kernel_stack,
+            restored_blob: None,
         }
     }
 
@@ -164,6 +168,7 @@ impl Task {
             address_space: None,
             kernel_stack_top,
             _kernel_stack: kernel_stack,
+            restored_blob: None,
         }
     }
 

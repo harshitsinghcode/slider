@@ -69,8 +69,6 @@ pub fn init() {
 
 /// Send a prompt, wait for the completion.
 pub fn infer(agent: &str, prompt: &str, token_budget: u64) -> Result<Completion, InferError> {
-    let _guard = WIRE.lock();
-
     // Request: I \t agent \t budget \t prompt, one line.
     let mut line = String::from("I\t");
     line.push_str(agent);
@@ -78,12 +76,49 @@ pub fn infer(agent: &str, prompt: &str, token_budget: u64) -> Result<Completion,
     push_u64(&mut line, token_budget);
     line.push('\t');
     escape_into(&mut line, prompt);
-    line.push('\n');
 
-    write_line(&line);
-
-    let response = read_line().ok_or(InferError::Timeout)?;
+    let response = transact(&line).ok_or(InferError::Timeout)?;
     parse_response(&response)
+}
+
+/// Persist an agent's checkpoint value on the host. The value is opaque here —
+/// the kernel decides its shape (progress plus budget); the bridge is a dumb
+/// blob store keyed by agent name.
+///
+/// Returns false on any failure. A missed checkpoint is not fatal: the agent
+/// re-does a little work, which is the whole point of checkpointing often.
+pub fn save(agent: &str, value: &str) -> bool {
+    let mut line = String::from("S\t");
+    line.push_str(agent);
+    line.push('\t');
+    escape_into(&mut line, value);
+
+    matches!(transact(&line).as_deref(), Some(r) if r.starts_with("O"))
+}
+
+/// Read back an agent's checkpoint, or `None` if there is none — a first run,
+/// or a fresh agent with no history.
+pub fn load(agent: &str) -> Option<String> {
+    let mut line = String::from("L\t");
+    line.push_str(agent);
+
+    let response = transact(&line)?;
+    // Reply: D \t value  (found), or  D  (nothing stored).
+    let mut fields = response.splitn(2, '\t');
+    match fields.next() {
+        Some("D") => fields.next().filter(|v| !v.is_empty()).map(unescape),
+        _ => None,
+    }
+}
+
+/// One request, one reply, with the wire held for the round trip. Two agents'
+/// traffic interleaved on the same byte stream would corrupt both.
+fn transact(request: &str) -> Option<String> {
+    let _guard = WIRE.lock();
+    let mut line = String::from(request);
+    line.push('\n');
+    write_line(&line);
+    read_line()
 }
 
 fn write_line(line: &str) {

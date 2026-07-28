@@ -22,6 +22,8 @@ const SYS_OBSERVE: u64 = 6;
 const SYS_FB_MAP: u64 = 7;
 const SYS_KEY: u64 = 8;
 const SYS_INFER: u64 = 9;
+const SYS_CHECKPOINT: u64 = 10;
+const SYS_RESTORE: u64 = 11;
 
 /// The only way out.
 ///
@@ -173,7 +175,106 @@ pub extern "C" fn _start(role: u64) -> ! {
         0 => invoice_agent(),
         1 => mail_agent(),
         2 => runaway_agent(),
+        4 => batch_agent(),
         _ => shell::run(),
+    }
+}
+
+/// Save progress across a reboot. Returns true on success.
+fn checkpoint(state: &[u8]) -> bool {
+    let n = unsafe { syscall2(SYS_CHECKPOINT, state.as_ptr() as u64, state.len() as u64) };
+    n != u64::MAX
+}
+
+/// Read back a saved checkpoint. Returns the bytes filled, or an empty slice on
+/// a first run.
+fn restore(out: &mut [u8]) -> usize {
+    let n = unsafe { syscall2(SYS_RESTORE, out.as_mut_ptr() as u64, out.len() as u64) };
+    if n == u64::MAX {
+        0
+    } else {
+        n as usize
+    }
+}
+
+/// The reboot demo.
+///
+/// Processes 200 items, checkpointing its progress after every batch. Kill the
+/// machine partway through and it comes back where it left off — with the CPU
+/// budget it had already spent, because the kernel persisted that too. A Linux
+/// process gets none of this for free.
+fn batch_agent() -> ! {
+    let mut buf = [0u8; 16];
+    let n = restore(&mut buf);
+
+    // The checkpoint is just the "done" counter, little-endian. Empty means a
+    // first run.
+    let mut done: u32 = 0;
+    if n >= 4 {
+        done = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        log("batch: resumed from a checkpoint");
+    } else {
+        log("batch: starting fresh");
+    }
+
+    while done < 200 {
+        work(300_000);
+        done += 20;
+
+        let saved = checkpoint(&done.to_le_bytes());
+
+        // Report progress on serial. The number is what proves resumption: on a
+        // fresh boot it climbs from 0; after a reboot it climbs from where the
+        // last checkpoint left it.
+        let mut line = Buf::new();
+        line.push("batch: ");
+        line.num(done);
+        line.push(if saved { "/200 (checkpointed)" } else { "/200 (no bridge)" });
+        log(line.as_str());
+    }
+
+    log("batch: complete");
+    exit()
+}
+
+/// Small fixed-capacity string builder, shared by the batch agent's logs.
+struct Buf {
+    bytes: [u8; 64],
+    len: usize,
+}
+
+impl Buf {
+    fn new() -> Buf {
+        Buf { bytes: [0; 64], len: 0 }
+    }
+    fn push(&mut self, s: &str) {
+        for &b in s.as_bytes() {
+            if self.len < self.bytes.len() {
+                self.bytes[self.len] = b;
+                self.len += 1;
+            }
+        }
+    }
+    fn num(&mut self, mut n: u32) {
+        if n == 0 {
+            self.push("0");
+            return;
+        }
+        let mut d = [0u8; 10];
+        let mut i = 0;
+        while n > 0 {
+            d[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+            i += 1;
+        }
+        let mut tmp = [0u8; 10];
+        for j in 0..i {
+            tmp[j] = d[i - 1 - j];
+        }
+        self.push(core::str::from_utf8(&tmp[..i]).unwrap_or(""));
+    }
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
     }
 }
 
@@ -525,7 +626,7 @@ mod shell {
         let mut y = MARGIN;
         fb.text(MARGIN, y, "SLIDER", ACCENT);
         y += LINE;
-        fb.text(MARGIN, y, "an agent-native operating system   -   M8, shell in ring 3", DIM);
+        fb.text(MARGIN, y, "an agent-native operating system   -   M10, resumable agents", DIM);
         y += LINE * 2;
 
         fb.text(MARGIN, y, "AGENTS", DIM);

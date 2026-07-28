@@ -208,6 +208,152 @@ fn audit_tokens(task: &str, spent: u64, total: u64, budget: u64) {
     );
 }
 
+/// Persist the running agent's state across a reboot.
+///
+/// The agent hands over its own progress bytes; the kernel wraps them with the
+/// budget it has metered — ticks and tokens — so a resumed agent comes back
+/// having *already spent* what it spent before, not reset to zero. Stored on
+/// the host through the bridge, keyed by agent name. Gated by `persist`.
+pub fn checkpoint(app: &[u8]) -> Result<(), SysError> {
+    let (task_name, allowed) =
+        with_current(|name, caps| (name, caps.has(&crate::capability::Capability::Persist)))?;
+    if !allowed {
+        audit(&task_name, "ckpt", "-", "DENIED (no persist capability)");
+        return Err(SysError::Denied);
+    }
+
+    let (used_ticks, used_tokens) =
+        x86_64::instructions::interrupts::without_interrupts(|| SCHEDULER.lock().current_budget_used())
+            .unwrap_or((0, 0));
+
+    // value = used_ticks , used_tokens , hex(app)
+    let mut value = alloc::string::String::new();
+    push_u64(&mut value, used_ticks);
+    value.push(',');
+    push_u64(&mut value, used_tokens);
+    value.push(',');
+    hex_encode(&mut value, app);
+
+    if crate::bridge::save(&task_name, &value) {
+        audit_ckpt(&task_name, used_ticks, used_tokens, app.len());
+        Ok(())
+    } else {
+        audit(&task_name, "ckpt", "-", "no bridge");
+        Err(SysError::WouldBlock)
+    }
+}
+
+/// Return the app half of a restored checkpoint, if this agent was resumed.
+/// The budget half was already applied to the task at spawn.
+pub fn restore() -> Result<Vec<u8>, SysError> {
+    let (task_name, allowed) =
+        with_current(|name, caps| (name, caps.has(&crate::capability::Capability::Persist)))?;
+    if !allowed {
+        return Err(SysError::Denied);
+    }
+
+    let blob = x86_64::instructions::interrupts::without_interrupts(|| {
+        SCHEDULER.lock().take_restored_blob()
+    });
+
+    match blob {
+        Some(bytes) => {
+            audit(&task_name, "restore", "-", "resumed");
+            Ok(bytes)
+        }
+        None => {
+            audit(&task_name, "restore", "-", "fresh start");
+            Ok(Vec::new())
+        }
+    }
+}
+
+/// Load a checkpoint at spawn and apply the budget half to the task.
+///
+/// Runs on the boot path, once per persist-capable agent, before the scheduler
+/// starts — so touching the bridge here holds no lock and races nothing.
+/// Returns the app blob to stash on the task for the agent's restore call.
+pub fn load_checkpoint(name: &str) -> Option<(u64, u64, Vec<u8>)> {
+    let value = crate::bridge::load(name)?;
+
+    // used_ticks , used_tokens , hex(app)
+    let mut fields = value.splitn(3, ',');
+    let used_ticks = fields.next().and_then(parse_u64_field)?;
+    let used_tokens = fields.next().and_then(parse_u64_field)?;
+    let app = fields.next().map(hex_decode).unwrap_or_default();
+
+    Some((used_ticks, used_tokens, app))
+}
+
+fn audit_ckpt(task: &str, ticks: u64, tokens: u64, app_len: usize) {
+    serial_println!(
+        "  [audit] {:<13} ckpt   saved ({} ticks, {} tok, {} app bytes)",
+        task,
+        ticks,
+        tokens,
+        app_len
+    );
+}
+
+fn push_u64(out: &mut alloc::string::String, mut n: u64) {
+    if n == 0 {
+        out.push('0');
+        return;
+    }
+    let mut digits = [0u8; 20];
+    let mut i = 0;
+    while n > 0 {
+        digits[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        i += 1;
+    }
+    while i > 0 {
+        i -= 1;
+        out.push(digits[i] as char);
+    }
+}
+
+fn parse_u64_field(s: &str) -> Option<u64> {
+    let mut n: u64 = 0;
+    for b in s.trim().bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        n = n.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+    }
+    Some(n)
+}
+
+fn hex_encode(out: &mut alloc::string::String, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xF) as usize] as char);
+    }
+}
+
+fn hex_decode(s: &str) -> Vec<u8> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let nibble = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        match (nibble(bytes[i]), nibble(bytes[i + 1])) {
+            (Some(hi), Some(lo)) => out.push((hi << 4) | lo),
+            _ => break,
+        }
+        i += 2;
+    }
+    out
+}
+
 /// Resolve the running task and hand its name and capabilities to `f`.
 ///
 /// Interrupts are masked for the lookup: the timer handler takes the same lock,

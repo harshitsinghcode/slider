@@ -130,6 +130,29 @@ impl Scheduler {
         self.tasks.get(self.current)
     }
 
+    /// Restore a checkpointed agent by name: its budget counters carry over
+    /// from before the reboot, and the app half waits for its next restore
+    /// call. This is what makes a resumed agent *continue* rather than restart
+    /// — its identity and spend survive the machine going down.
+    pub fn restore_into(&mut self, name: &str, used_ticks: u64, used_tokens: u64, blob: Vec<u8>) {
+        if let Some(task) = self.tasks.iter_mut().find(|t| t.name == name) {
+            task.used_ticks = used_ticks;
+            task.used_tokens = used_tokens;
+            task.restored_blob = Some(blob);
+        }
+    }
+
+    /// The running task's spend, for bundling into a checkpoint.
+    pub fn current_budget_used(&self) -> Option<(u64, u64)> {
+        self.current_task().map(|t| (t.used_ticks, t.used_tokens))
+    }
+
+    /// Hand the running task its restored app blob, once. Taken rather than
+    /// cloned so a second restore call correctly sees nothing.
+    pub fn take_restored_blob(&mut self) -> Option<Vec<u8>> {
+        self.tasks.get_mut(self.current)?.restored_blob.take()
+    }
+
     pub fn used_tokens_of(&self, name: &str) -> Option<u64> {
         self.tasks.iter().find(|t| t.name == name).map(|t| t.used_tokens)
     }

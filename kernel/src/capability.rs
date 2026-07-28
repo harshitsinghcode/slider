@@ -43,6 +43,9 @@ pub enum Capability {
     Infer { max_tokens: u64 },
     /// Reach exactly one host. Enforced when the bridge lands.
     Net(String),
+    /// Checkpoint and restore across a reboot. The agent's durable identity —
+    /// progress, budget spent — lives in a store it reaches only through this.
+    Persist,
     /// Read the scheduler's view of every agent. The shell needs this to draw
     /// the board; almost nothing else should have it.
     Observe,
@@ -68,6 +71,10 @@ impl Capability {
         Capability::Infer { max_tokens }
     }
 
+    pub const fn persist() -> Capability {
+        Capability::Persist
+    }
+
     fn authorizes(&self, path: &str, access: Access) -> bool {
         match (self, access) {
             (Capability::FsRead(prefix), Access::Read) => path.starts_with(prefix.as_str()),
@@ -85,6 +92,7 @@ impl fmt::Display for Capability {
             Capability::Send(a) => write!(f, "send:{a}"),
             Capability::Infer { max_tokens } => write!(f, "infer:{max_tokens}tok"),
             Capability::Net(host) => write!(f, "net:{host}"),
+            Capability::Persist => write!(f, "persist"),
             Capability::Observe => write!(f, "observe"),
             Capability::Framebuffer => write!(f, "ui.framebuffer"),
         }
