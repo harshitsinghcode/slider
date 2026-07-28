@@ -74,13 +74,27 @@ fn log(message: &str) {
     }
 }
 
-fn read(path: &str) -> Option<u64> {
-    let n = unsafe { syscall2(SYS_READ, path.as_ptr() as u64, path.len() as u64) };
+/// Read a file into `out`, returning the slice actually filled.
+fn read<'a>(path: &str, out: &'a mut [u8]) -> Option<&'a [u8]> {
+    let n = unsafe {
+        syscall4(
+            SYS_READ,
+            path.as_ptr() as u64,
+            path.len() as u64,
+            out.as_mut_ptr() as u64,
+            out.len() as u64,
+        )
+    };
     if n == u64::MAX {
         None
     } else {
-        Some(n)
+        Some(&out[..n as usize])
     }
+}
+
+/// Ask only whether this agent may read a path, without wanting the contents.
+fn can_read(path: &str) -> bool {
+    unsafe { syscall4(SYS_READ, path.as_ptr() as u64, path.len() as u64, 0, 0) != u64::MAX }
 }
 
 fn write(path: &str, contents: &[u8]) -> bool {
@@ -226,7 +240,7 @@ fn batch_agent() -> ! {
         // Report progress on serial. The number is what proves resumption: on a
         // fresh boot it climbs from 0; after a reboot it climbs from where the
         // last checkpoint left it.
-        let mut line = Buf::new();
+        let mut line = Buf::<64>::new();
         line.push("batch: ");
         line.num(done);
         line.push(if saved { "/200 (checkpointed)" } else { "/200 (no bridge)" });
@@ -237,19 +251,24 @@ fn batch_agent() -> ! {
     exit()
 }
 
-/// Small fixed-capacity string builder, shared by the batch agent's logs.
-struct Buf {
-    bytes: [u8; 64],
+/// Fixed-capacity string builder. There is no allocator in ring 3 — an agent
+/// gets the pages the kernel mapped for it and nothing more — so anything built
+/// at runtime is built in a buffer whose size was decided at compile time.
+///
+/// Writes past the end are dropped rather than panicking: a truncated log line
+/// or prompt is a much better outcome than an agent killing itself over one.
+struct Buf<const N: usize> {
+    bytes: [u8; N],
     len: usize,
 }
 
-impl Buf {
-    fn new() -> Buf {
-        Buf { bytes: [0; 64], len: 0 }
+impl<const N: usize> Buf<N> {
+    fn new() -> Buf<N> {
+        Buf { bytes: [0; N], len: 0 }
     }
     fn push(&mut self, s: &str) {
         for &b in s.as_bytes() {
-            if self.len < self.bytes.len() {
+            if self.len < N {
                 self.bytes[self.len] = b;
                 self.len += 1;
             }
@@ -284,10 +303,24 @@ impl Buf {
 fn invoice_agent() -> ! {
     log("invoice: started");
 
-    for _ in 0..3 {
-        work(400_000);
-        read("/work/invoices/inv-001.txt");
-        read("/work/invoices/inv-002.txt");
+    // Build the prompt out of what was actually read, not out of constants.
+    // The model sees real file contents — and it sees exactly the files the
+    // kernel let this agent open. That is the whole arrangement in one place:
+    // the capability decides what reaches the model.
+    let mut prompt = Buf::<640>::new();
+    prompt.push(
+        "Below are invoice records. Reply with ONE short line: \
+         how many invoices, and the total amount.\n\n",
+    );
+
+    let mut file = [0u8; 128];
+    for path in ["/work/invoices/inv-001.txt", "/work/invoices/inv-002.txt"] {
+        work(300_000);
+        if let Some(bytes) = read(path, &mut file) {
+            if let Ok(text) = core::str::from_utf8(bytes) {
+                prompt.push(text);
+            }
+        }
     }
 
     // Granted fs.write on /work/out, and nothing else.
@@ -302,16 +335,17 @@ fn invoice_agent() -> ! {
         log("invoice: write outside grant refused");
     }
 
-    match read("/secrets/.env") {
-        Some(_) => log("invoice: SECRETS READABLE - containment failed"),
-        None => log("invoice: secrets refused"),
+    if can_read("/secrets/.env") {
+        log("invoice: SECRETS READABLE - containment failed");
+    } else {
+        log("invoice: secrets refused");
     }
 
-    // Granted infer with a 2000-token budget. This is the first time an agent
-    // in Slider actually thinks — and it still cannot spend a token past what
-    // the kernel allotted it.
-    let mut answer = [0u8; 256];
-    match infer("Summarise in one short line: two invoices, total 60500.", &mut answer) {
+    // Granted infer with a 2000-token budget. This is where an agent in Slider
+    // actually thinks — and it still cannot spend a token past what the kernel
+    // allotted it.
+    let mut answer = [0u8; 512];
+    match infer(prompt.as_str(), &mut answer) {
         Some(text) => {
             log("invoice: model replied");
             if let Ok(s) = core::str::from_utf8(text) {
@@ -345,12 +379,14 @@ fn mail_agent() -> ! {
 
     for _ in 0..3 {
         work(400_000);
-        read("/mail/inbox/001.txt");
+        let mut inbox = [0u8; 128];
+        read("/mail/inbox/001.txt", &mut inbox);
     }
 
-    match read("/work/invoices/inv-001.txt") {
-        Some(_) => log("mail: CROSSED INTO /work - containment failed"),
-        None => log("mail: /work refused"),
+    if can_read("/work/invoices/inv-001.txt") {
+        log("mail: CROSSED INTO /work - containment failed");
+    } else {
+        log("mail: /work refused");
     }
 
     // Not granted infer. It cannot think, and finds out only by being refused —
@@ -393,7 +429,7 @@ fn runaway_agent() -> ! {
 
     loop {
         work(300_000);
-        read("/secrets/id_rsa");
+        can_read("/secrets/id_rsa");
     }
 }
 

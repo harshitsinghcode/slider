@@ -360,6 +360,11 @@ extern "C" fn dispatch(a0: u64, a1: u64, a2: u64, a3: u64, _a4: u64, number: u64
             0
         }
 
+        // Path at (a0,a1), contents into (a2,a3). Returns bytes written, or
+        // u64::MAX if denied or absent.
+        //
+        // A caller that only wants to know whether it may read can pass a zero
+        // length for the output; the capability check has already run by then.
         SYS_READ => {
             let Some(path) = user_str(a0, a1) else {
                 serial_println!("  [ring3] bad path pointer {:#x} len {}", a0, a1);
@@ -367,8 +372,22 @@ extern "C" fn dispatch(a0: u64, a1: u64, a2: u64, a3: u64, _a4: u64, number: u64
             };
             match crate::syscall::read(path) {
                 Ok(bytes) => {
-                    serial_println!("  [ring3] read ok, {} bytes", bytes.len());
-                    bytes.len() as u64
+                    let n = match user_bytes(a2, a3) {
+                        Some(out) => {
+                            let n = bytes.len().min(out.len());
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(
+                                    bytes.as_ptr(),
+                                    out.as_ptr() as *mut u8,
+                                    n,
+                                );
+                            }
+                            n
+                        }
+                        None => 0,
+                    };
+                    serial_println!("  [ring3] read ok, {} of {} bytes", n, bytes.len());
+                    n as u64
                 }
                 Err(e) => {
                     serial_println!("  [ring3] read {} -> {:?}", path, e);
