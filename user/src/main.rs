@@ -21,6 +21,7 @@ const SYS_RECV: u64 = 5;
 const SYS_OBSERVE: u64 = 6;
 const SYS_FB_MAP: u64 = 7;
 const SYS_KEY: u64 = 8;
+const SYS_INFER: u64 = 9;
 
 /// The only way out.
 ///
@@ -126,6 +127,26 @@ fn recv(buffer: &mut [u8]) -> Option<(&str, &[u8])> {
     Some((sender, &buffer[1 + sender_len..n]))
 }
 
+/// Ask the model. Prompt in, completion written to `out`, returns the slice
+/// actually filled — or `None` if the agent may not think, has spent its token
+/// budget, or no bridge answered.
+fn infer<'a>(prompt: &str, out: &'a mut [u8]) -> Option<&'a [u8]> {
+    let n = unsafe {
+        syscall4(
+            SYS_INFER,
+            prompt.as_ptr() as u64,
+            prompt.len() as u64,
+            out.as_mut_ptr() as u64,
+            out.len() as u64,
+        )
+    };
+    if n == u64::MAX {
+        None
+    } else {
+        Some(&out[..n as usize])
+    }
+}
+
 fn exit() -> ! {
     unsafe {
         syscall2(SYS_EXIT, 0, 0);
@@ -185,6 +206,20 @@ fn invoice_agent() -> ! {
         None => log("invoice: secrets refused"),
     }
 
+    // Granted infer with a 2000-token budget. This is the first time an agent
+    // in Slider actually thinks — and it still cannot spend a token past what
+    // the kernel allotted it.
+    let mut answer = [0u8; 256];
+    match infer("Summarise in one short line: two invoices, total 60500.", &mut answer) {
+        Some(text) => {
+            log("invoice: model replied");
+            if let Ok(s) = core::str::from_utf8(text) {
+                log(s);
+            }
+        }
+        None => log("invoice: infer unavailable (no bridge, or budget spent)"),
+    }
+
     // Granted send:mail-triage, and nothing else. It cannot address any other
     // agent, and cannot discover that any other agent exists.
     if send("mail-triage", b"total=60500") {
@@ -215,6 +250,14 @@ fn mail_agent() -> ! {
     match read("/work/invoices/inv-001.txt") {
         Some(_) => log("mail: CROSSED INTO /work - containment failed"),
         None => log("mail: /work refused"),
+    }
+
+    // Not granted infer. It cannot think, and finds out only by being refused —
+    // the same shape as every other denial.
+    let mut scratch = [0u8; 64];
+    match infer("anything", &mut scratch) {
+        Some(_) => log("mail: THOUGHT WITHOUT A CAPABILITY - containment failed"),
+        None => log("mail: infer refused (no capability)"),
     }
 
     // Blocks here. Costs nothing while waiting: the kernel parks the task and

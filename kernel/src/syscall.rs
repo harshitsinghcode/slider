@@ -144,6 +144,70 @@ pub fn try_recv() -> Result<Option<crate::intent::Intent>, SysError> {
     Ok(crate::intent::BUS.lock().take(&task_name))
 }
 
+/// Ask the model, if the task may and can afford to.
+///
+/// Two gates, in order: the capability (may it think at all?) and the token
+/// budget (has it thought too much already?). Both live here, in the kernel,
+/// not in the agent and not in the bridge — the agent cannot lift its own
+/// limit, and the bridge is told the remaining allowance rather than trusted
+/// to enforce it.
+pub fn infer(prompt: &str) -> Result<alloc::string::String, SysError> {
+    let (task_name, budget, used) =
+        with_current(|name, caps| (name, caps.infer_budget(), 0u64))?;
+
+    let Some(budget) = budget else {
+        audit(&task_name, "infer", "-", "DENIED (no infer capability)");
+        return Err(SysError::Denied);
+    };
+
+    // Read the running total under the same lock, so it cannot change between
+    // the check and the charge.
+    let used = read_used_tokens(&task_name).unwrap_or(used);
+    if used >= budget {
+        audit(&task_name, "infer", "-", "DENIED (token budget spent)");
+        return Err(SysError::Denied);
+    }
+
+    let remaining = budget - used;
+    match crate::bridge::infer(&task_name, prompt, remaining) {
+        Ok(completion) => {
+            charge_tokens(&task_name, completion.tokens);
+            audit_tokens(&task_name, completion.tokens, used + completion.tokens, budget);
+            Ok(completion.text)
+        }
+        Err(crate::bridge::InferError::Timeout) => {
+            audit(&task_name, "infer", "-", "no bridge (timeout)");
+            Err(SysError::WouldBlock)
+        }
+        Err(_) => {
+            audit(&task_name, "infer", "-", "bridge error");
+            Err(SysError::NotFound)
+        }
+    }
+}
+
+/// Add tokens to the running task's tally, exhausting it if this tips it over.
+fn charge_tokens(name: &str, tokens: u64) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut sched = SCHEDULER.lock();
+        sched.charge_tokens_of(name, tokens);
+    });
+}
+
+fn read_used_tokens(name: &str) -> Option<u64> {
+    x86_64::instructions::interrupts::without_interrupts(|| SCHEDULER.lock().used_tokens_of(name))
+}
+
+fn audit_tokens(task: &str, spent: u64, total: u64, budget: u64) {
+    serial_println!(
+        "  [audit] {:<13} infer  {} tok  ({}/{} used)",
+        task,
+        spent,
+        total,
+        budget
+    );
+}
+
 /// Resolve the running task and hand its name and capabilities to `f`.
 ///
 /// Interrupts are masked for the lookup: the timer handler takes the same lock,

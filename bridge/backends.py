@@ -185,9 +185,39 @@ class BedrockBackend:
             raise BackendError(f"cannot reach bedrock in {self.region}: {exc}") from exc
 
 
+class MockBackend:
+    """A deterministic, offline backend.
+
+    No model, no network, no cost. It exists so the whole path — kernel syscall,
+    serial hop, token metering, budget enforcement — can be exercised end to end
+    without Ollama installed or a cloud quota to spend. The reply is canned; the
+    token count is derived from the prompt so budgets behave believably.
+    """
+
+    name = "mock"
+
+    def __init__(self, config: Config):
+        self.max_tokens = config.max_tokens
+
+    def infer(self, prompt: str) -> Completion:
+        reply = "Two invoices totalling 60500; nothing outstanding."
+        # Roughly a token per four characters, which is close enough to make
+        # budget arithmetic land where a real model would put it.
+        return Completion(
+            text=reply,
+            input_tokens=max(1, len(prompt) // 4),
+            output_tokens=max(1, len(reply) // 4),
+            backend=self.name,
+        )
+
+
 def build(config: Config):
+    if config.backend == "mock":
+        return MockBackend(config)
     if config.backend == "bedrock":
         return BedrockBackend(config)
     if config.backend == "ollama":
         return OllamaBackend(config)
-    raise BackendError(f"unknown backend {config.backend!r}; use ollama or bedrock")
+    raise BackendError(
+        f"unknown backend {config.backend!r}; use mock, ollama or bedrock"
+    )

@@ -64,6 +64,10 @@ impl Capability {
         Capability::Send(agent.to_string())
     }
 
+    pub fn infer(max_tokens: u64) -> Capability {
+        Capability::Infer { max_tokens }
+    }
+
     fn authorizes(&self, path: &str, access: Access) -> bool {
         match (self, access) {
             (Capability::FsRead(prefix), Access::Read) => path.starts_with(prefix.as_str()),
@@ -117,6 +121,16 @@ impl CapSet {
 
     pub fn has(&self, cap: &Capability) -> bool {
         self.caps.iter().any(|c| core::mem::discriminant(c) == core::mem::discriminant(cap))
+    }
+
+    /// The agent's inference token allowance, if it holds an `infer`
+    /// capability at all. `None` means it may not think — which is a real
+    /// state, not an oversight: an agent that only moves files never should.
+    pub fn infer_budget(&self) -> Option<u64> {
+        self.caps.iter().find_map(|c| match c {
+            Capability::Infer { max_tokens } => Some(*max_tokens),
+            _ => None,
+        })
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Capability> {

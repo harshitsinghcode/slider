@@ -43,19 +43,42 @@ often denied.)
 
 ## Use
 
+Try a backend directly:
+
 ```
-python bridge.py --prompt "two sentences about scheduling"
+python bridge.py --backend mock --prompt "anything"
 python bridge.py --backend bedrock --prompt "two sentences about scheduling"
-python bridge.py --serve
 ```
 
-`--serve` reads JSON requests on stdin and writes JSON responses on stdout —
-the same framing the kernel will use over serial, so the protocol can be
-exercised before the kernel can speak it.
+`mock` is a deterministic, offline backend — no model, no network, no cost. It
+exists so the whole path can be exercised without Ollama installed or a cloud
+quota to spend.
 
-```json
-{"op": "infer", "agent": "invoice-sum", "prompt": "...", "token_budget": 2000}
+## Serving the kernel
+
+`cargo run -p boot -- run` gives QEMU a second serial port (COM2) as a listening
+socket on `127.0.0.1:4555`. Connect the bridge to it:
+
 ```
+python bridge.py --backend mock --connect 127.0.0.1:4555
+```
+
+The kernel writes a tab-framed request, the bridge answers, and `infer()`
+returns in ring 3 with the token count metered against the agent's budget. The
+kernel has no JSON parser and should not grow one, so the serial hop is a
+minimal line protocol:
+
+```
+request:  I \t agent \t token_budget \t prompt
+reply:    O \t tokens \t text      (ok)
+          E \t message             (error)
+```
+
+`--serve` is the older stdin/stdout JSON form, kept for poking at the protocol
+by hand.
+
+If no bridge is connected, `infer()` times out after a couple of seconds and the
+agent is told so — the machine does not hang.
 
 ## Cost
 

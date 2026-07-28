@@ -17,6 +17,7 @@
 extern crate alloc;
 
 mod allocator;
+mod bridge;
 mod capability;
 mod elf;
 mod gdt;
@@ -131,6 +132,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     userspace::init_syscall();
     serial_println!("[boot] syscall gate       ok");
 
+    bridge::init();
+    serial_println!("[boot] bridge (com2)      ok");
+
     // The agent arrives as a ramdisk beside the kernel — an ELF the kernel
     // parses, not code linked into it.
     let ramdisk = boot_info.ramdisk_addr.into_option().map(|addr| unsafe {
@@ -196,7 +200,8 @@ fn run_agents(
             CapSet::new()
                 .with(Capability::fs_read("/work/invoices"))
                 .with(Capability::fs_write("/work/out"))
-                .with(Capability::send("mail-triage")),
+                .with(Capability::send("mail-triage"))
+                .with(Capability::infer(2000)),
         ),
         (
             "mail-triage",
@@ -223,8 +228,8 @@ fn run_agents(
     interrupts::without_interrupts(|| sched::SCHEDULER.lock().start());
 
     serial_println!("");
-    serial_println!("[boot] M8 complete — shell in ring 3, board drawn from userspace");
-    serial_println!("       next: M9 infer()");
+    serial_println!("[boot] M9 complete — infer() over the host bridge, tokens metered");
+    serial_println!("       next: M10 freeze / resume across reboot");
     serial_println!("");
     serial_println!("[sched] shell + 3 agents running — preemption on");
     serial_println!("");

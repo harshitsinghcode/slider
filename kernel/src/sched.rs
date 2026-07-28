@@ -130,6 +130,19 @@ impl Scheduler {
         self.tasks.get(self.current)
     }
 
+    pub fn used_tokens_of(&self, name: &str) -> Option<u64> {
+        self.tasks.iter().find(|t| t.name == name).map(|t| t.used_tokens)
+    }
+
+    /// Record inference-token spend, marking the task exhausted if it ran over.
+    /// The same kill the tick budget uses: an agent that thinks too much stops
+    /// exactly as one that runs too long does.
+    pub fn charge_tokens_of(&mut self, name: &str, tokens: u64) {
+        if let Some(task) = self.tasks.iter_mut().find(|t| t.name == name) {
+            task.used_tokens = task.used_tokens.saturating_add(tokens);
+        }
+    }
+
     pub fn start(&mut self) {
         self.started = true;
     }

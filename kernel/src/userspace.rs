@@ -312,6 +312,7 @@ const SYS_RECV: u64 = 5;
 const SYS_OBSERVE: u64 = 6;
 const SYS_FB_MAP: u64 = 7;
 const SYS_KEY: u64 = 8;
+const SYS_INFER: u64 = 9;
 
 /// Bytes per agent record handed to `observe`. Both sides know this layout by
 /// hand — the kernel and the shell are separate crates with no shared type.
@@ -479,6 +480,29 @@ extern "C" fn dispatch(a0: u64, a1: u64, a2: u64, a3: u64, _a4: u64, number: u64
         // One key, or zero. Non-blocking: the shell polls between redraws
         // rather than parking, because it also has a screen to keep current.
         SYS_KEY => crate::keyboard::pop_key().map_or(0, u64::from),
+
+        // Think. Prompt at (a0,a1), completion written to (a2,a3) — a separate
+        // buffer, because the prompt is usually a string literal in a read-only
+        // page and writing the answer over it would fault. Returns the byte
+        // length written, or u64::MAX on denial, timeout, or error.
+        SYS_INFER => {
+            let (Some(prompt), Some(out)) = (user_str(a0, a1), user_bytes(a2, a3)) else {
+                return u64::MAX;
+            };
+            let out_ptr = out.as_ptr() as *mut u8;
+            let out_cap = out.len();
+            match crate::syscall::infer(prompt) {
+                Ok(text) => {
+                    let bytes = text.as_bytes();
+                    let n = bytes.len().min(out_cap);
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(bytes.as_ptr(), out_ptr, n);
+                    }
+                    n as u64
+                }
+                Err(_) => u64::MAX,
+            }
+        }
 
         // Same shape as a fault kill: leave the runnable set, then halt until
         // the next tick switches away for good.

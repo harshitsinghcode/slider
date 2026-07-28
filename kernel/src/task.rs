@@ -66,6 +66,10 @@ pub struct Task {
     _stack: Vec<u8>,
     pub budget_ticks: u64,
     pub used_ticks: u64,
+    /// Inference tokens spent so far. Metered exactly like ticks, and against a
+    /// separate allowance — an agent can exhaust its thinking without exhausting
+    /// its CPU, and the kernel stops it either way.
+    pub used_tokens: u64,
     /// Everything this task may do. Empty means it can do nothing.
     pub caps: CapSet,
     /// Private view of memory. `None` for kernel tasks, which run in the
@@ -133,6 +137,7 @@ impl Task {
             _stack: stack,
             budget_ticks,
             used_ticks: 0,
+            used_tokens: 0,
             caps,
             address_space: Some(address_space),
             kernel_stack_top,
@@ -154,6 +159,7 @@ impl Task {
             _stack: Vec::new(),
             budget_ticks: u64::MAX,
             used_ticks: 0,
+            used_tokens: 0,
             caps: CapSet::new(),
             address_space: None,
             kernel_stack_top,

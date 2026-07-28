@@ -182,8 +182,16 @@ fn run_qemu(image: &Path, headless: bool) {
         .args(["-machine", accel_for_host()])
         .arg("-drive")
         .arg(format!("format=raw,file={}", image.display()))
-        // Serial to the terminal: this is the kernel's only output until M3.5.
+        // COM1: the kernel's log, straight to this terminal.
         .args(["-serial", "stdio"])
+        // COM2: the infer() transport. A listening socket the host bridge
+        // connects to. wait=off so the machine boots whether or not a bridge
+        // is there — infer() times out gracefully if nobody answers.
+        .args([
+            "-chardev",
+            "socket,id=bridge,host=127.0.0.1,port=4555,server=on,wait=off",
+        ])
+        .args(["-serial", "chardev:bridge"])
         .args(["-m", "256M"])
         // Halt instead of looping forever on a triple fault.
         .arg("-no-reboot")

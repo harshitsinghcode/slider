@@ -1,0 +1,213 @@
+//! Transport to the host bridge, over COM2.
+//!
+//! Slider carries no model. `infer()` writes one line to the host and reads one
+//! back — request and response, framed as tab-separated fields on a second
+//! serial port. The bridge on the other end turns that into a call to Ollama,
+//! Bedrock, or a mock, and returns the completion with a token count.
+//!
+//! This is the bridge-first strategy made concrete (DESIGN.md §5.1): a real
+//! virtio-serial driver would replace the port below and change nothing above
+//! it. A plain 16550 UART is enough to prove the path.
+//!
+//! The read is bounded. If no bridge is connected — the common case for anyone
+//! who just wants to watch the OS boot — infer times out and the agent is told
+//! so, rather than the machine hanging forever waiting for an answer that is
+//! not coming.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use spin::Mutex;
+use x86_64::instructions::port::Port;
+
+const COM2: u16 = 0x2F8;
+
+/// How long to wait for a response before giving up. Coarse — this is a spin
+/// count, not real time — but generous enough that a local model answering in
+/// a second or two comes back well within it, while a missing bridge does not
+/// hang the system.
+const READ_TIMEOUT: u64 = 4_000_000_000;
+
+/// One infer in flight on the wire at a time. Two agents' requests interleaved
+/// on the same byte stream would corrupt both.
+static WIRE: Mutex<()> = Mutex::new(());
+
+#[derive(Debug, Clone, Copy)]
+pub enum InferError {
+    /// No response within the timeout — most likely no bridge is connected.
+    Timeout,
+    /// The bridge answered, but with an error (backend down, quota, …).
+    Bridge,
+    /// The response did not parse.
+    Malformed,
+}
+
+pub struct Completion {
+    pub text: String,
+    pub tokens: u64,
+}
+
+/// Set up COM2. Standard 16550 init: 38400 8N1, FIFO on, interrupts off (this
+/// path polls).
+pub fn init() {
+    unsafe {
+        let mut line_ctrl: Port<u8> = Port::new(COM2 + 3);
+        let mut int_enable: Port<u8> = Port::new(COM2 + 1);
+        let mut divisor_lo: Port<u8> = Port::new(COM2);
+        let mut divisor_hi: Port<u8> = Port::new(COM2 + 1);
+        let mut fifo_ctrl: Port<u8> = Port::new(COM2 + 2);
+        let mut modem_ctrl: Port<u8> = Port::new(COM2 + 4);
+
+        int_enable.write(0x00);
+        line_ctrl.write(0x80); // DLAB: divisor next
+        divisor_lo.write(0x03); // 115200 / 3 = 38400 baud
+        divisor_hi.write(0x00);
+        line_ctrl.write(0x03); // 8 bits, no parity, one stop
+        fifo_ctrl.write(0xC7); // enable + clear FIFOs, 14-byte threshold
+        modem_ctrl.write(0x0B); // DTR, RTS, OUT2
+    }
+}
+
+/// Send a prompt, wait for the completion.
+pub fn infer(agent: &str, prompt: &str, token_budget: u64) -> Result<Completion, InferError> {
+    let _guard = WIRE.lock();
+
+    // Request: I \t agent \t budget \t prompt, one line.
+    let mut line = String::from("I\t");
+    line.push_str(agent);
+    line.push('\t');
+    push_u64(&mut line, token_budget);
+    line.push('\t');
+    escape_into(&mut line, prompt);
+    line.push('\n');
+
+    write_line(&line);
+
+    let response = read_line().ok_or(InferError::Timeout)?;
+    parse_response(&response)
+}
+
+fn write_line(line: &str) {
+    let mut data: Port<u8> = Port::new(COM2);
+    let mut status: Port<u8> = Port::new(COM2 + 5);
+
+    for byte in line.bytes() {
+        unsafe {
+            // Wait for the transmit holding register to empty (LSR bit 5).
+            while status.read() & 0x20 == 0 {
+                core::hint::spin_loop();
+            }
+            data.write(byte);
+        }
+    }
+}
+
+/// Read until newline, or give up. Returns the line without the newline.
+fn read_line() -> Option<String> {
+    let mut data: Port<u8> = Port::new(COM2);
+    let mut status: Port<u8> = Port::new(COM2 + 5);
+
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut spins: u64 = 0;
+
+    loop {
+        let ready = unsafe { status.read() & 0x01 != 0 };
+        if ready {
+            let byte = unsafe { data.read() };
+            if byte == b'\n' {
+                return String::from_utf8(bytes).ok();
+            }
+            if byte != b'\r' {
+                bytes.push(byte);
+            }
+            spins = 0;
+        } else {
+            spins += 1;
+            if spins > READ_TIMEOUT {
+                return None;
+            }
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// Response: O \t tokens \t text  (ok), or  E \t message  (error).
+fn parse_response(line: &str) -> Result<Completion, InferError> {
+    let mut fields = line.splitn(3, '\t');
+    match fields.next() {
+        Some("O") => {
+            let tokens = fields.next().and_then(parse_u64).ok_or(InferError::Malformed)?;
+            let text = fields.next().ok_or(InferError::Malformed)?;
+            Ok(Completion {
+                text: unescape(text),
+                tokens,
+            })
+        }
+        Some("E") => Err(InferError::Bridge),
+        _ => Err(InferError::Malformed),
+    }
+}
+
+/// Escape the field separators so a prompt with newlines or tabs survives the
+/// wire. Reversed by `unescape`.
+fn escape_into(out: &mut String, s: &str) {
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+}
+
+fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some(other) => out.push(other),
+                None => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn push_u64(out: &mut String, mut n: u64) {
+    if n == 0 {
+        out.push('0');
+        return;
+    }
+    let mut digits = [0u8; 20];
+    let mut i = 0;
+    while n > 0 {
+        digits[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        i += 1;
+    }
+    while i > 0 {
+        i -= 1;
+        out.push(digits[i] as char);
+    }
+}
+
+fn parse_u64(s: &str) -> Option<u64> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut n: u64 = 0;
+    for b in s.bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        n = n.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+    }
+    Some(n)
+}

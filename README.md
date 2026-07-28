@@ -19,9 +19,27 @@ SLIDER                                    today: ₹340 left
   >_ _
 ```
 
-**Status:** M8 — the shell is a ring 3 process. It renders the board itself,
-from the framebuffer mapped into its own address space, reading scheduler state
-through a capability. The kernel no longer draws anything. Next: M9, `infer()`.
+**Status:** M9 — agents can think. `infer()` is a syscall gated by a token
+budget the kernel meters, carried to a host bridge over a second serial port.
+The shell renders the board in ring 3; the kernel draws nothing. Next: M10,
+freeze and resume across a reboot.
+
+An agent with an `infer` capability and a 2000-token budget asks the model to
+summarise its work; one without the capability is refused. The kernel meters
+the spend and would stop the agent if it ran over, exactly as it stops one that
+runs out of CPU:
+
+```
+  [audit] mail-triage   infer -                            DENIED (no infer capability)
+  [ring3] mail: infer refused (no capability)
+
+  [audit] invoice-sum   infer  25 tok  (25/2000 used)
+  [ring3] invoice: model replied
+  [ring3] Two invoices totalling 60500; nothing outstanding.
+```
+
+The model runs on the [host bridge](bridge/), never in the kernel — Ollama or a
+mock locally, Bedrock for real runs. The kernel cannot tell which answered.
 
 The shell holds `ui.framebuffer` and `observe` and nothing else — it cannot
 read a file, spawn an agent, or reach the network. If it panics it takes the
