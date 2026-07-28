@@ -18,6 +18,9 @@ const SYS_EXIT: u64 = 2;
 const SYS_WRITE: u64 = 3;
 const SYS_SEND: u64 = 4;
 const SYS_RECV: u64 = 5;
+const SYS_OBSERVE: u64 = 6;
+const SYS_FB_MAP: u64 = 7;
+const SYS_KEY: u64 = 8;
 
 /// The only way out.
 ///
@@ -148,7 +151,8 @@ pub extern "C" fn _start(role: u64) -> ! {
     match role {
         0 => invoice_agent(),
         1 => mail_agent(),
-        _ => runaway_agent(),
+        2 => runaway_agent(),
+        _ => shell::run(),
     }
 }
 
@@ -253,4 +257,284 @@ fn runaway_agent() -> ! {
 fn panic(_info: &PanicInfo) -> ! {
     log("agent panicked");
     exit()
+}
+
+// ---------------------------------------------------------------------------
+// The shell.
+//
+// A ring 3 process like any other. It holds ui.framebuffer and observe, and
+// nothing else — it cannot read a file, spawn an agent, or reach the network.
+// If it panics it takes only the screen down; the agents keep running and the
+// kernel can restart it. Contrast a desktop where the shell dying is the
+// session dying.
+// ---------------------------------------------------------------------------
+mod shell {
+    use super::{syscall2, SYS_FB_MAP, SYS_KEY, SYS_OBSERVE};
+    use noto_sans_mono_bitmap::{get_raster, get_raster_width, FontWeight, RasterHeight};
+
+    const FONT: RasterHeight = RasterHeight::Size16;
+    const WEIGHT: FontWeight = FontWeight::Regular;
+    const LINE: usize = 20;
+    const MARGIN: usize = 24;
+
+    type Rgb = (u8, u8, u8);
+    const BG: Rgb = (0x0E, 0x10, 0x14);
+    const FG: Rgb = (0xC8, 0xCC, 0xD4);
+    const DIM: Rgb = (0x6A, 0x71, 0x7D);
+    const ACCENT: Rgb = (0x7A, 0xC7, 0xA3);
+    const WARN: Rgb = (0xE0, 0xA0, 0x5A);
+    const DANGER: Rgb = (0xD9, 0x6B, 0x6B);
+
+    struct Fb {
+        base: *mut u8,
+        width: usize,
+        height: usize,
+        stride: usize,
+        bpp: usize,
+        format: u32,
+    }
+
+    impl Fb {
+        fn pixel(&self, x: usize, y: usize, c: Rgb, intensity: u8) {
+            if x >= self.width || y >= self.height {
+                return;
+            }
+            // Blend toward the background; the font is antialiased, so writing
+            // full-strength pixels would look chunky.
+            let blend = |fg: u8, bg: u8| {
+                let a = intensity as u16;
+                (((fg as u16 * a) + (bg as u16 * (255 - a))) / 255) as u8
+            };
+            let (r, g, b) = (blend(c.0, BG.0), blend(c.1, BG.1), blend(c.2, BG.2));
+            let offset = (y * self.stride + x) * self.bpp;
+            unsafe {
+                let p = self.base.add(offset);
+                match self.format {
+                    0 => {
+                        p.write_volatile(r);
+                        p.add(1).write_volatile(g);
+                        p.add(2).write_volatile(b);
+                    }
+                    _ => {
+                        // BGR, and a safe default for anything else.
+                        p.write_volatile(b);
+                        p.add(1).write_volatile(g);
+                        p.add(2).write_volatile(r);
+                    }
+                }
+            }
+        }
+
+        fn clear(&self) {
+            for y in 0..self.height {
+                for x in 0..self.width {
+                    self.pixel(x, y, BG, 255);
+                }
+            }
+        }
+
+        fn glyph(&self, x: usize, y: usize, ch: char, c: Rgb) -> usize {
+            let width = get_raster_width(WEIGHT, FONT);
+            let raster = match get_raster(ch, WEIGHT, FONT) {
+                Some(r) => r,
+                None => return width,
+            };
+            for (dy, row) in raster.raster().iter().enumerate() {
+                for (dx, &v) in row.iter().enumerate() {
+                    if v > 0 {
+                        self.pixel(x + dx, y + dy, c, v);
+                    }
+                }
+            }
+            width
+        }
+
+        fn text(&self, x: usize, y: usize, s: &str, c: Rgb) -> usize {
+            let mut cursor = x;
+            for ch in s.chars() {
+                cursor += self.glyph(cursor, y, ch, c);
+            }
+            cursor
+        }
+    }
+
+    /// Fixed-capacity string, so the shell formats numbers without an allocator.
+    struct Buf {
+        bytes: [u8; 96],
+        len: usize,
+    }
+
+    impl Buf {
+        fn new() -> Buf {
+            Buf { bytes: [0; 96], len: 0 }
+        }
+        fn push(&mut self, s: &str) {
+            for &b in s.as_bytes() {
+                if self.len < self.bytes.len() {
+                    self.bytes[self.len] = b;
+                    self.len += 1;
+                }
+            }
+        }
+        fn num(&mut self, mut n: u32) {
+            if n == 0 {
+                self.push("0");
+                return;
+            }
+            let mut digits = [0u8; 10];
+            let mut i = 0;
+            while n > 0 {
+                digits[i] = b'0' + (n % 10) as u8;
+                n /= 10;
+                i += 1;
+            }
+            let mut tmp = [0u8; 10];
+            for j in 0..i {
+                tmp[j] = digits[i - 1 - j];
+            }
+            self.push(core::str::from_utf8(&tmp[..i]).unwrap_or(""));
+        }
+        fn as_str(&self) -> &str {
+            core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
+        }
+    }
+
+    fn fb_map() -> Option<Fb> {
+        let mut dims = [0u32; 8];
+        let base = unsafe {
+            syscall2(SYS_FB_MAP, dims.as_mut_ptr() as u64, (dims.len() * 4) as u64)
+        };
+        if base == 0 {
+            return None;
+        }
+        Some(Fb {
+            base: base as *mut u8,
+            width: dims[0] as usize,
+            height: dims[1] as usize,
+            stride: dims[2] as usize,
+            bpp: dims[3] as usize,
+            format: dims[4],
+        })
+    }
+
+    fn observe(buffer: &mut [u8]) -> usize {
+        unsafe { syscall2(SYS_OBSERVE, buffer.as_mut_ptr() as u64, buffer.len() as u64) as usize }
+    }
+
+    fn key() -> Option<char> {
+        let k = unsafe { syscall2(SYS_KEY, 0, 0) };
+        if k == 0 {
+            None
+        } else {
+            char::from_u32(k as u32)
+        }
+    }
+
+    const REC: usize = 32;
+
+    pub fn run() -> ! {
+        let Some(fb) = fb_map() else {
+            super::log("shell: no framebuffer capability");
+            super::exit();
+        };
+        super::log("shell: rendering in ring 3");
+
+        let mut records = [0u8; REC * 16];
+        let mut line: [u8; 64] = [0; 64];
+        let mut line_len = 0usize;
+
+        loop {
+            // Drain typed keys into the prompt line.
+            while let Some(c) = key() {
+                match c {
+                    '\n' | '\r' => line_len = 0,
+                    '\u{8}' => {
+                        line_len = line_len.saturating_sub(1);
+                    }
+                    c if !c.is_control() && line_len < line.len() => {
+                        let mut b = [0u8; 4];
+                        let s = c.encode_utf8(&mut b);
+                        for &byte in s.as_bytes() {
+                            if line_len < line.len() {
+                                line[line_len] = byte;
+                                line_len += 1;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let count = observe(&mut records);
+            draw(&fb, &records, count, &line[..line_len]);
+
+            // Redraw a few times a second; the board does not change fast, and
+            // a tight loop would just burn budget the agents could use.
+            for _ in 0..2_000_000 {
+                core::hint::spin_loop();
+            }
+        }
+    }
+
+    fn draw(fb: &Fb, records: &[u8], count: usize, line: &[u8]) {
+        fb.clear();
+
+        let mut y = MARGIN;
+        fb.text(MARGIN, y, "SLIDER", ACCENT);
+        y += LINE;
+        fb.text(MARGIN, y, "an agent-native operating system   -   M8, shell in ring 3", DIM);
+        y += LINE * 2;
+
+        fb.text(MARGIN, y, "AGENTS", DIM);
+        fb.text(MARGIN + 220, y, "state", DIM);
+        fb.text(MARGIN + 400, y, "budget", DIM);
+        y += LINE;
+
+        for i in 0..count {
+            let base = i * REC;
+            let rec = &records[base..base + REC];
+            let name_len = rec[16] as usize;
+            let name = core::str::from_utf8(&rec[..name_len.min(16)]).unwrap_or("?");
+            let used = u32::from_le_bytes([rec[20], rec[21], rec[22], rec[23]]);
+            let budget = u32::from_le_bytes([rec[24], rec[25], rec[26], rec[27]]);
+
+            let (label, color) = match rec[17] {
+                1 => ("running", WARN),
+                2 => ("KILLED budget", DANGER),
+                3 => ("KILLED fault", DANGER),
+                4 => ("done", ACCENT),
+                5 => ("waiting", DIM),
+                _ => ("ready", WARN),
+            };
+
+            fb.text(MARGIN, y, name, FG);
+            fb.text(MARGIN + 220, y, label, color);
+
+            let mut b = Buf::new();
+            // The shell's budget is u64::MAX, capped to u32 on the way out.
+            // Showing the number is noise; it is the one task that is meant to
+            // run without a limit.
+            if budget == u32::MAX {
+                b.push("system, no limit");
+            } else {
+                b.num(used);
+                b.push("/");
+                b.num(budget);
+                b.push(" ticks");
+            }
+            fb.text(MARGIN + 400, y, b.as_str(), DIM);
+            y += LINE;
+        }
+
+        y += LINE;
+        let mut cursor = fb.text(MARGIN, y, ">_ ", ACCENT);
+        cursor = fb.text(cursor, y, core::str::from_utf8(line).unwrap_or(""), FG);
+        // Block cursor drawn as a rectangle; the basic-latin font has no glyph
+        // for it.
+        for dy in 3..15 {
+            for dx in 0..9 {
+                fb.pixel(cursor + dx, y + dy, FG, 200);
+            }
+        }
+    }
 }

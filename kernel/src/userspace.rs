@@ -18,6 +18,7 @@ use crate::memory::BootInfoFrameAllocator;
 use crate::serial_println;
 use x86_64::registers::model_specific::{Efer, EferFlags, LStar, SFMask, Star};
 use x86_64::registers::rflags::RFlags;
+use spin::Mutex;
 use x86_64::structures::paging::{
     FrameAllocator, Mapper, Page, PageTableFlags, PhysFrame, Size4KiB,
 };
@@ -27,7 +28,82 @@ use x86_64::VirtAddr;
 /// stack down from here — both far from anything the kernel uses, so a stray
 /// pointer in either direction is obviously wrong.
 pub const USER_STACK_TOP: u64 = 0x0000_5000_0000;
+
+/// Where the framebuffer appears in the shell's address space. Only the shell
+/// ever has this mapped — the pixels have exactly one owner.
+pub const USER_FB_BASE: u64 = 0x0000_7000_0000;
 const USER_STACK_PAGES: u64 = 4;
+
+/// Everything the shell needs to draw: where the pixels are and how to read
+/// them. Captured at boot, before the console takes the framebuffer.
+#[derive(Clone, Copy)]
+pub struct FbMeta {
+    /// The framebuffer's address in the *kernel* mapping. Used to translate to
+    /// physical frames, which then get a second mapping in the shell.
+    pub kernel_virt: u64,
+    pub len: usize,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub bytes_per_pixel: u32,
+    /// 0 = RGB, 1 = BGR, 2 = other.
+    pub format: u32,
+}
+
+static FB_META: Mutex<Option<FbMeta>> = Mutex::new(None);
+
+pub fn set_fb_meta(meta: FbMeta) {
+    *FB_META.lock() = Some(meta);
+}
+
+pub fn fb_meta() -> Option<FbMeta> {
+    *FB_META.lock()
+}
+
+/// Map the framebuffer into a task's address space.
+///
+/// The pixels already live somewhere — the bootloader mapped them for the
+/// kernel. This does not copy them; it hands the *same physical frames* a
+/// second virtual address inside the shell, USER_ACCESSIBLE this time. The
+/// shell and the kernel console then write the same screen, which is fine:
+/// after boot the kernel writes only serial and leaves the pixels to the shell.
+pub fn map_framebuffer_into(
+    dst: &mut impl Mapper<Size4KiB>,
+    kernel: &impl Mapper<Size4KiB>,
+    frame_allocator: &mut BootInfoFrameAllocator,
+    meta: &FbMeta,
+) {
+    let pages = meta.len.div_ceil(4096);
+    let parent_flags =
+        PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
+    let page_flags = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::USER_ACCESSIBLE
+        | PageTableFlags::NO_EXECUTE;
+
+    for i in 0..pages {
+        let kernel_page: Page =
+            Page::containing_address(VirtAddr::new(meta.kernel_virt + (i * 4096) as u64));
+        let frame = kernel
+            .translate_page(kernel_page)
+            .expect("framebuffer page not mapped in the kernel");
+
+        let user_page: Page =
+            Page::containing_address(VirtAddr::new(USER_FB_BASE + (i * 4096) as u64));
+
+        unsafe {
+            dst.map_to_with_table_flags(user_page, frame, page_flags, parent_flags, frame_allocator)
+                .expect("framebuffer mapping failed")
+                .flush();
+        }
+    }
+
+    serial_println!(
+        "[shell] framebuffer       {} pages at {:#x} (ring 3)",
+        pages,
+        USER_FB_BASE
+    );
+}
 
 /// Point the CPU at our syscall handler and enable the instruction.
 pub fn init_syscall() {
@@ -233,6 +309,18 @@ const SYS_EXIT: u64 = 2;
 const SYS_WRITE: u64 = 3;
 const SYS_SEND: u64 = 4;
 const SYS_RECV: u64 = 5;
+const SYS_OBSERVE: u64 = 6;
+const SYS_FB_MAP: u64 = 7;
+const SYS_KEY: u64 = 8;
+
+/// Bytes per agent record handed to `observe`. Both sides know this layout by
+/// hand — the kernel and the shell are separate crates with no shared type.
+///
+///   [0..16]  name, null-padded      [16] name length
+///   [17]     state code             [18..20] pad
+///   [20..24] used ticks   (u32 LE)  [24..28] budget ticks (u32 LE)
+///   [28..32] pad
+const OBSERVE_RECORD: usize = 32;
 
 /// Kill the running agent after a fault it caused.
 ///
@@ -347,6 +435,51 @@ extern "C" fn dispatch(a0: u64, a1: u64, a2: u64, a3: u64, _a4: u64, number: u64
             }
         }
 
+        // Fill the caller's buffer with one record per agent. Gated: reading
+        // the scheduler's whole view is exactly the ambient knowledge agents
+        // are otherwise denied, so only a holder of `observe` gets it.
+        SYS_OBSERVE => {
+            if !current_has(&crate::capability::Capability::Observe) {
+                return u64::MAX;
+            }
+            let capacity = a1 as usize / OBSERVE_RECORD;
+            let snapshot = x86_64::instructions::interrupts::without_interrupts(|| {
+                crate::sched::SCHEDULER.lock().snapshot()
+            });
+            let count = snapshot.len().min(capacity);
+            for (i, view) in snapshot.iter().take(count).enumerate() {
+                write_observe_record(a0 + (i * OBSERVE_RECORD) as u64, view);
+            }
+            count as u64
+        }
+
+        // Report where the framebuffer is and how to read it. The pages were
+        // mapped into this task at spawn; this only tells it the dimensions.
+        SYS_FB_MAP => {
+            if !current_has(&crate::capability::Capability::Framebuffer) {
+                return 0;
+            }
+            let Some(meta) = *FB_META.lock() else {
+                return 0;
+            };
+            if user_bytes(a0, a1).is_none() || a1 < 20 {
+                return 0;
+            }
+            unsafe {
+                let dst = a0 as *mut u32;
+                dst.add(0).write(meta.width);
+                dst.add(1).write(meta.height);
+                dst.add(2).write(meta.stride);
+                dst.add(3).write(meta.bytes_per_pixel);
+                dst.add(4).write(meta.format);
+            }
+            USER_FB_BASE
+        }
+
+        // One key, or zero. Non-blocking: the shell polls between redraws
+        // rather than parking, because it also has a screen to keep current.
+        SYS_KEY => crate::keyboard::pop_key().map_or(0, u64::from),
+
         // Same shape as a fault kill: leave the runnable set, then halt until
         // the next tick switches away for good.
         SYS_EXIT => {
@@ -382,6 +515,42 @@ const USER_MIN: u64 = 0x10_0000;
 /// which is a denial of service — not an escape, but not acceptable either.
 fn user_str<'a>(ptr: u64, len: u64) -> Option<&'a str> {
     core::str::from_utf8(user_bytes(ptr, len)?).ok()
+}
+
+/// Does the running task hold this capability?
+fn current_has(cap: &crate::capability::Capability) -> bool {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        crate::sched::SCHEDULER
+            .lock()
+            .current_task()
+            .is_some_and(|t| t.caps.has(cap))
+    })
+}
+
+/// Pack one agent into the observe buffer, per the layout at OBSERVE_RECORD.
+fn write_observe_record(ptr: u64, view: &crate::sched::TaskView) {
+    use crate::task::State;
+
+    let mut record = [0u8; OBSERVE_RECORD];
+
+    let name = view.name.as_bytes();
+    let n = name.len().min(16);
+    record[..n].copy_from_slice(&name[..n]);
+    record[16] = n as u8;
+    record[17] = match view.state {
+        State::Ready => 0,
+        State::Running => 1,
+        State::Exhausted => 2,
+        State::Faulted => 3,
+        State::Finished => 4,
+        State::Blocked => 5,
+    };
+    record[20..24].copy_from_slice(&(view.used_ticks as u32).to_le_bytes());
+    record[24..28].copy_from_slice(&(view.budget_ticks.min(u32::MAX as u64) as u32).to_le_bytes());
+
+    unsafe {
+        core::ptr::copy_nonoverlapping(record.as_ptr(), ptr as *mut u8, OBSERVE_RECORD);
+    }
 }
 
 /// Hand a received intent to ring 3.

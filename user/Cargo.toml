@@ -14,6 +14,15 @@ edition = "2021"
 name = "agent"
 path = "src/main.rs"
 
+[dependencies]
+# The shell renders its own board now, so it carries its own font — the same
+# one the kernel console used, but in ring 3 where the UI belongs.
+noto-sans-mono-bitmap = { version = "0.3", default-features = false, features = [
+    "regular",
+    "size_16",
+    "unicode-basic-latin",
+] }
+
 [profile.release]
 panic = "abort"
 opt-level = "s"

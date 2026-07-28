@@ -25,6 +25,9 @@ use x86_64::structures::paging::{
 };
 use x86_64::{PhysAddr, VirtAddr};
 
+/// The kernel's own mapper over the address space it booted in.
+pub type KernelMapper = OffsetPageTable<'static>;
+
 /// Wrap the page tables the bootloader already built.
 ///
 /// # Safety

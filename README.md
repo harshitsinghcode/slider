@@ -19,9 +19,30 @@ SLIDER                                    today: ₹340 left
   >_ _
 ```
 
-**Status:** M7 — agents talk over a capability-gated intent bus. Every agent is
-a real ELF binary in ring 3, in its own address space, preemptively scheduled
-under its own budget. Next: M8, moving the shell into userspace.
+**Status:** M8 — the shell is a ring 3 process. It renders the board itself,
+from the framebuffer mapped into its own address space, reading scheduler state
+through a capability. The kernel no longer draws anything. Next: M9, `infer()`.
+
+The shell holds `ui.framebuffer` and `observe` and nothing else — it cannot
+read a file, spawn an agent, or reach the network. If it panics it takes the
+screen and nothing more; the agents keep running and the kernel can restart it.
+Contrast a desktop, where the shell dying is the session dying.
+
+```
+SLIDER
+an agent-native operating system   -   M8, shell in ring 3
+
+AGENTS                state           budget
+shell                 running         system, no limit
+invoice-sum           done            5/400 ticks
+mail-triage           done            4/400 ticks
+runaway               KILLED fault    1/40 ticks
+
+>_ █
+```
+
+The prompt is live: keystrokes reach the shell through a `SYS_KEY` syscall, and
+it draws the line itself.
 
 Agents live in [`user/`](user/src/main.rs): compiled separately, shipped beside
 the kernel as a ramdisk, parsed by the kernel's ELF loader. Data the kernel

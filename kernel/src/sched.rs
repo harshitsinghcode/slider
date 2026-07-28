@@ -41,9 +41,6 @@ pub struct TaskView {
     pub state: State,
     pub used_ticks: u64,
     pub budget_ticks: u64,
-    /// Rendered rather than borrowed, so the board never holds the scheduler
-    /// lock while drawing.
-    pub caps: String,
 }
 
 pub static SCHEDULER: Mutex<Scheduler> = Mutex::new(Scheduler::new());
@@ -52,7 +49,6 @@ pub struct Scheduler {
     tasks: Vec<Task>,
     current: usize,
     started: bool,
-    pub ticks: u64,
 }
 
 /// What `tick` decided. Raw pointers because the switch happens *after* the
@@ -73,7 +69,6 @@ impl Scheduler {
             tasks: Vec::new(),
             current: 0,
             started: false,
-            ticks: 0,
         }
     }
 
@@ -144,7 +139,6 @@ impl Scheduler {
         if !self.started {
             return None;
         }
-        self.ticks += 1;
 
         // Task 0 is the idle task and is not metered — it exists precisely so
         // there is always somewhere to go once everything else is spent.
@@ -237,28 +231,6 @@ impl Scheduler {
         self.tasks[self.current].name.clone()
     }
 
-    pub fn report(&self) {
-        serial_println!("");
-        serial_println!("[sched] {} ticks elapsed", self.ticks);
-        for task in &self.tasks {
-            if task.id == 0 {
-                serial_println!("        {:<14} idle", task.name);
-            } else {
-                serial_println!(
-                    "        {:<14} {:?}  {}/{} ticks",
-                    task.name,
-                    task.state,
-                    task.used_ticks,
-                    task.budget_ticks
-                );
-            }
-        }
-    }
-
-    pub fn all_done(&self) -> bool {
-        self.tasks.iter().skip(1).all(|t| !t.is_runnable())
-    }
-
     /// Copy out what the board needs, so the renderer never holds this lock
     /// while drawing. Skips task 0 — the idle task is not an agent.
     pub fn snapshot(&self) -> Vec<TaskView> {
@@ -270,7 +242,6 @@ impl Scheduler {
                 state: t.state,
                 used_ticks: t.used_ticks,
                 budget_ticks: t.budget_ticks,
-                caps: describe(&t.caps),
             })
             .collect()
     }

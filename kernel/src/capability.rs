@@ -43,6 +43,12 @@ pub enum Capability {
     Infer { max_tokens: u64 },
     /// Reach exactly one host. Enforced when the bridge lands.
     Net(String),
+    /// Read the scheduler's view of every agent. The shell needs this to draw
+    /// the board; almost nothing else should have it.
+    Observe,
+    /// Map the framebuffer and draw. Held by the shell alone — the whole point
+    /// of one screen is that only one thing owns the pixels.
+    Framebuffer,
 }
 
 impl Capability {
@@ -75,6 +81,8 @@ impl fmt::Display for Capability {
             Capability::Send(a) => write!(f, "send:{a}"),
             Capability::Infer { max_tokens } => write!(f, "infer:{max_tokens}tok"),
             Capability::Net(host) => write!(f, "net:{host}"),
+            Capability::Observe => write!(f, "observe"),
+            Capability::Framebuffer => write!(f, "ui.framebuffer"),
         }
     }
 }
@@ -105,6 +113,10 @@ impl CapSet {
         self.caps
             .iter()
             .any(|c| matches!(c, Capability::Send(target) if target == agent))
+    }
+
+    pub fn has(&self, cap: &Capability) -> bool {
+        self.caps.iter().any(|c| core::mem::discriminant(c) == core::mem::discriminant(cap))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Capability> {
