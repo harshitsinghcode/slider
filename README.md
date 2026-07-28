@@ -200,4 +200,4 @@ bridge/   the host side of infer() and checkpointing
 
 ## License
 
-TBD
+Apache 2.0 — see [LICENSE](LICENSE).
