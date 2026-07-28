@@ -231,8 +231,53 @@ locations. Quit with ctrl-a x.
 ```
 kernel/   the kernel: scheduler, capabilities, syscalls, console, ELF loader
 user/     a ring 3 agent, its own workspace — different target, different flags
-boot/     builds both and wraps them into bootable BIOS/UEFI images
+boot/     builds both, wraps them into bootable images, and builds the ISO
+bridge/   the host side of infer() and checkpointing
 ```
+
+## Running it somewhere real
+
+`cargo run -p boot` produces three artifacts in `target/`:
+
+| Artifact | For |
+|---|---|
+| `slider.iso` | The distributable. UEFI only — see below. |
+| `slider-uefi.img` | Raw UEFI disk image |
+| `slider-bios.img` | Raw BIOS disk image, for pre-UEFI machines |
+
+`slider.iso` is a **hybrid image**: an ISO 9660 filesystem with an El Torito
+UEFI entry, plus a GPT hidden in the 32 KiB system area that ISO 9660 reserves
+and ignores. One file, two identities — attach it as a CD and firmware follows
+El Torito; write it to a USB stick and firmware finds the GPT and its EFI system
+partition. Both paths are tested.
+
+**Real hardware.** Write `slider.iso` to a USB stick with
+[balenaEtcher](https://etcher.balena.io/) or Rufus (DD mode), boot from it, and
+disable Secure Boot — the bootloader is unsigned.
+
+**VirtualBox / VMware / UTM.** New VM, type "Other/Unknown 64-bit", **enable
+EFI**, attach `slider.iso`, 256 MB RAM is plenty. Enable the serial port if you
+want the kernel log; the board renders on the screen either way.
+
+**QEMU.** `cargo run -p boot -- run` handles this, including the COM2 socket the
+bridge connects to.
+
+> If you are testing UEFI in QEMU by hand: firmware caches its boot order in the
+> NVRAM vars file. One failed boot can leave it stuck on PXE, and every later
+> attempt then fails for a reason that has nothing to do with the image. Start
+> from a fresh copy of `edk2-i386-vars.fd` when a boot mysteriously will not
+> take. This cost hours to find.
+
+### What does not work
+
+- **Legacy BIOS from the ISO.** The bootloader's stage 1 assumes a 512-byte
+  sector hard disk; a CD gives it 2048. Use `slider-bios.img` on USB instead.
+- **USB keyboards on real hardware.** Input is PS/2 only (DESIGN.md §6). The
+  board renders and agents run, but typing needs an xHCI driver that does not
+  exist yet. Every VM emulates PS/2, so this only bites on bare metal.
+- **Any storage or network device.** There are no drivers. The host bridge
+  stands in, over serial, which means bare metal gets the board and the agents
+  but not `infer()` or checkpointing.
 
 ## License
 

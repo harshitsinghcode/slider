@@ -7,6 +7,8 @@
 //! future web build, UEFI for real hardware. Building both from day one keeps
 //! the real-hardware path free instead of expensive later.
 
+mod iso;
+
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 
@@ -43,6 +45,17 @@ fn main() {
 
     println!("       bios  {}", bios.display());
     println!("       uefi  {}", uefi.display());
+
+    // The distributable artifact. The .img files boot from USB; this is what
+    // VMs want attached as a CD, and what a person expects to download.
+    let iso_path = out.join("slider.iso");
+    match iso::build(&iso_path, &bios, &uefi) {
+        Ok(()) => {
+            let size = std::fs::metadata(&iso_path).map(|m| m.len()).unwrap_or(0);
+            println!("       iso   {}  ({} MiB)", iso_path.display(), size / (1024 * 1024));
+        }
+        Err(e) => eprintln!("[boot] iso build failed: {e}"),
+    }
 
     if run {
         run_qemu(&bios, headless);
