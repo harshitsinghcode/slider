@@ -383,13 +383,6 @@ fn write_boot_catalog(
     uefi[8..12].copy_from_slice(&efi_lba.to_le_bytes());
 }
 
-/// El Torito counts hard-disk-emulation images in 512-byte virtual sectors,
-/// and the field is 16 bits. Large images overflow it; firmware reads the real
-/// geometry from the MBR, so saturating is standard rather than a compromise.
-fn virtual_sectors(iso_sectors: u32) -> u16 {
-    (iso_sectors * 4).min(u16::MAX as u32) as u16
-}
-
 fn write_path_tables(iso: &mut [u8]) {
     for (lba, big_endian) in [(LBA_PATH_TABLE_L, false), (LBA_PATH_TABLE_M, true)] {
         let table = sector_mut(iso, lba);
