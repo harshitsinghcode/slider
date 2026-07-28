@@ -82,7 +82,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     serial_println!("");
     serial_println!("   ▄▄▄  SLIDER");
     serial_println!("         an agent-native operating system");
-    serial_println!("         v{}  ·  M2", env!("CARGO_PKG_VERSION"));
+    serial_println!("         v{}  ·  M10", env!("CARGO_PKG_VERSION"));
     serial_println!("");
 
     gdt::init();

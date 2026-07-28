@@ -2,7 +2,7 @@
 /target/
 **/target/
 Cargo.lock
-
+.claude/
 # Cargo.lock should be committed once the kernel stabilises — reproducible
 # builds matter more for an OS image than for a library.
 
