@@ -226,7 +226,9 @@ def connect_and_serve(backend, host: str, port: int, retries: int = 40) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Slider host bridge")
-    parser.add_argument("--backend", choices=["mock", "ollama", "bedrock"])
+    parser.add_argument(
+        "--backend", choices=["mock", "groq", "openai", "ollama", "bedrock"]
+    )
     parser.add_argument("--model")
     parser.add_argument("--prompt")
     parser.add_argument("--serve", action="store_true")

@@ -43,6 +43,9 @@ def load_dotenv(path: Path | None = None) -> None:
 @dataclass(frozen=True)
 class Config:
     backend: str
+    api_base: str
+    api_model: str
+    api_key: str
     bedrock_model: str
     bedrock_region: str
     ollama_model: str
@@ -61,14 +64,17 @@ class Config:
 def load() -> Config:
     load_dotenv()
 
-    # Local by default, and that is not laziness. During M9 the infer path gets
-    # hit thousands of times a day and ~90% of those runs are debugging noise
-    # nobody reads the output of. Spending cloud credits on that is waste;
-    # the cloud is for demos and real agent runs.
-    backend = os.environ.get("SLIDER_BACKEND", "ollama").lower()
+    # Groq by default: a free tier with no card, fast enough that the kernel's
+    # idle-wait usually never leaves its spin phase, and no multi-gigabyte
+    # download before anything works. Ollama is the better answer once you are
+    # iterating hard and want it offline and unmetered.
+    backend = os.environ.get("SLIDER_BACKEND", "groq").lower()
 
     return Config(
         backend=backend,
+        api_base=os.environ.get("SLIDER_API_BASE", "https://api.groq.com/openai/v1"),
+        api_model=os.environ.get("SLIDER_API_MODEL", "llama-3.1-8b-instant"),
+        api_key=os.environ.get("SLIDER_API_KEY", ""),
         bedrock_model=os.environ.get("SLIDER_BEDROCK_MODEL", "google.gemma-3-4b-it"),
         bedrock_region=os.environ.get("AWS_REGION", "us-east-1"),
         ollama_model=os.environ.get("SLIDER_OLLAMA_MODEL", "gemma3:4b"),

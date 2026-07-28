@@ -18,6 +18,9 @@ from dataclasses import dataclass
 from config import Config
 
 
+USER_AGENT = "slider-bridge/0.1"
+
+
 @dataclass
 class Completion:
     text: str
@@ -185,6 +188,81 @@ class BedrockBackend:
             raise BackendError(f"cannot reach bedrock in {self.region}: {exc}") from exc
 
 
+class OpenAICompatBackend:
+    """Anything speaking the OpenAI chat-completions shape.
+
+    Written against the wire format rather than one vendor, because that format
+    is what Groq, OpenRouter, the HuggingFace router, llama.cpp's server and
+    half a dozen others all expose. Point `SLIDER_API_BASE` somewhere else and
+    this keeps working.
+
+    Groq is the default: free tier, no card, and fast enough that the kernel's
+    idle-wait rarely gets past its spin phase.
+
+    Still stdlib-only. A bearer token and JSON is the whole protocol.
+    """
+
+    name = "openai"
+
+    def __init__(self, config: Config):
+        if not config.api_key:
+            raise BackendError(
+                "no API key. Put SLIDER_API_KEY in bridge/.env — "
+                "get a free one at https://console.groq.com/keys"
+            )
+        self.base = config.api_base.rstrip("/")
+        self.model = config.api_model
+        self.key = config.api_key
+        self.max_tokens = config.max_tokens
+
+    def infer(self, prompt: str) -> Completion:
+        body = json.dumps(
+            {
+                "model": self.model,
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": self.max_tokens,
+            }
+        ).encode()
+
+        request = urllib.request.Request(
+            f"{self.base}/chat/completions",
+            data=body,
+            headers={
+                "Authorization": f"Bearer {self.key}",
+                "Content-Type": "application/json",
+                # urllib announces itself as "Python-urllib/3.x", which sits on
+                # Cloudflare's blocklist — the request never reaches the API and
+                # comes back as a 403 with error 1010, which reads like a
+                # rejected key. It is not.
+                "User-Agent": USER_AGENT,
+            },
+        )
+
+        try:
+            with urllib.request.urlopen(request, timeout=120) as response:
+                payload = json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode(errors="replace")[:400]
+            hint = {
+                401: " — key rejected.",
+                404: f" — no model {self.model!r} here. Check SLIDER_API_MODEL.",
+                429: " — rate limited, not broken. The free tier has a daily cap.",
+            }.get(exc.code, "")
+            raise BackendError(f"{self.base} returned {exc.code}: {detail}{hint}") from exc
+        except urllib.error.URLError as exc:
+            raise BackendError(f"cannot reach {self.base}: {exc}") from exc
+
+        text = payload["choices"][0]["message"]["content"]
+        usage = payload.get("usage", {})
+
+        return Completion(
+            text=text,
+            input_tokens=usage.get("prompt_tokens", 0),
+            output_tokens=usage.get("completion_tokens", 0),
+            backend=self.name,
+        )
+
+
 class MockBackend:
     """A deterministic, offline backend.
 
@@ -214,10 +292,13 @@ class MockBackend:
 def build(config: Config):
     if config.backend == "mock":
         return MockBackend(config)
+    if config.backend in ("openai", "groq"):
+        return OpenAICompatBackend(config)
     if config.backend == "bedrock":
         return BedrockBackend(config)
     if config.backend == "ollama":
         return OllamaBackend(config)
     raise BackendError(
-        f"unknown backend {config.backend!r}; use mock, ollama or bedrock"
+        f"unknown backend {config.backend!r}; "
+        "use mock, groq, ollama or bedrock"
     )
