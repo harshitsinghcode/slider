@@ -31,6 +31,16 @@ const FAST_SPINS: u64 = 200_000;
 /// throughout.
 const IDLE_WAKEUPS: u64 = 12_000;
 
+/// Cap on a single reply.
+///
+/// Not just tidiness. On a machine with no COM2 at all — a browser emulator, or
+/// real hardware without a second UART — reads of an unmapped port return 0xFF.
+/// The status register then always looks "data ready" and the data register
+/// always yields 0xFF, which is not a newline, so an uncapped loop would append
+/// forever and exhaust the heap. The bound turns absent hardware into an
+/// ordinary timeout.
+const MAX_LINE: usize = 8192;
+
 /// One infer in flight on the wire at a time. Two agents' requests interleaved
 /// on the same byte stream would corrupt both.
 static WIRE: Mutex<()> = Mutex::new(());
@@ -183,6 +193,9 @@ fn read_line() -> Option<String> {
             let byte = unsafe { data.read() };
             if byte == b'\n' {
                 return String::from_utf8(bytes).ok();
+            }
+            if bytes.len() >= MAX_LINE {
+                return None;
             }
             if byte != b'\r' {
                 bytes.push(byte);

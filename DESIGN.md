@@ -348,7 +348,7 @@ contradict the premise.
 |---|---|
 | **`slider.iso`** | Canonical. Real hardware and every VM. This *is* Slider. |
 | **`slider.ova`** | Pre-configured appliance. Import, press start, done. |
-| **Browser demo** | First contact. Zero install, platform-neutral. |
+| **Browser demo** | ~~First contact. Zero install, platform-neutral.~~ **Blocked — see below.** |
 
 All three come from one kernel build. The OVA wraps the same ISO with
 settings baked in; the web build needs hardware assumptions kept minimal
@@ -357,6 +357,21 @@ settings baked in; the web build needs hardware assumptions kept minimal
 **In the OVA, enable the serial console.** It is off by default in VMs, and
 Slider's early output goes to serial — without it users see a blank screen and
 assume it crashed.
+
+**The browser demo is blocked, and not by us.** No browser x86 emulator runs
+64-bit guests. v86 lists "64-bit extensions" among the things it does not
+implement and states plainly that 64-bit kernels are unsupported; Qemu.js is
+the same; ktock/qemu-wasm has 64-bit guest support only "under discussion".
+
+This was tried, not assumed. Under v86 the bootloader runs correctly — stages
+load, the kernel and ramdisk land at the right addresses, the E820 map prints —
+and then it dies at exactly the point it enables long mode. The symptom matches
+the documented limitation precisely.
+
+The only ways out are all bad: rewrite the kernel as 32-bit (which discards
+`syscall`, the ring 3 setup, and most of the memory code), or wait for a 64-bit
+capable wasm emulator. Until one exists, first contact is a recorded demo plus
+the ISO — which is how most OS projects introduce themselves anyway.
 
 **AWS AMI — deferred, and further than it looks.** Running Slider on EC2 would
 be a genuine distribution path (connect from a browser, no VM setup). But EC2

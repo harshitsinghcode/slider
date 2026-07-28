@@ -12,14 +12,28 @@ It is also where credentials live. An agent that wants to think holds a
 of a pipe the agent cannot address. If an agent misbehaves, there is no token
 for it to leak, because it never held one.
 
+## Backends
+
+| | What it is |
+|---|---|
+| `groq` | Free tier, no credit card, very fast. The default. Get a key at [console.groq.com/keys](https://console.groq.com/keys). |
+| `ollama` | Local, offline, unmetered. Best once you are iterating hard. |
+| `mock` | No model at all — exercises the whole path with nothing installed. |
+| `bedrock` | Costs credits. |
+
+`groq` is really "anything speaking the OpenAI chat-completions shape", so
+OpenRouter, the HuggingFace router and a local llama.cpp server all work by
+pointing `SLIDER_API_BASE` elsewhere.
+
 ## Setup
 
 ```
 copy .env.example .env
 ```
 
-Then open `.env` and paste your key into `AWS_BEARER_TOKEN_BEDROCK=`. Nothing
-in this package writes to that file, and `.env` is gitignored.
+Then open **`.env`** — the copy, not the template — and paste your key into
+`SLIDER_API_KEY=`. `.env` is gitignored; `.env.example` is tracked, so a key
+left there gets committed. Nothing in this package writes to either file.
 
 For the local backend:
 
