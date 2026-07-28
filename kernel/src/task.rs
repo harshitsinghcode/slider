@@ -6,14 +6,13 @@
 //! selecting the task — that is the kill switch, and it is not a request the
 //! task can decline.
 //!
-//! Only CPU ticks are metered here. Token and rupee budgets attach to the same
-//! structure once `infer()` exists (M9); the enforcement point is identical.
+//! Two budgets are metered here against the same kill: CPU ticks, and the
+//! inference tokens `infer()` spends. An agent can exhaust either one.
 //!
-//! **Known accounting gap.** Ticks arriving while interrupts are disabled are
-//! lost, so a task that spends its time inside `without_interrupts` — serial
-//! output, say — is undercharged. Tasks are still ring 0 today and can mask
-//! interrupts at will, which makes the budget defeatable in principle. M5 fixes
-//! this by construction: ring 3 cannot touch the interrupt flag.
+//! **Known accounting gap.** Ticks that arrive while interrupts are disabled
+//! are lost, so time spent inside the kernel is undercharged. Agents cannot
+//! exploit this — ring 3 cannot touch the interrupt flag, which is why they run
+//! there — but it does mean tick counts are approximate rather than exact.
 
 use crate::capability::CapSet;
 use crate::memory::AddressSpace;
@@ -83,6 +82,9 @@ pub struct Task {
     /// The app half of a checkpoint restored at spawn, waiting to be handed to
     /// the agent when it calls restore. `None` on a first run.
     pub restored_blob: Option<Vec<u8>>,
+    /// Set while the task is parked inside a syscall waiting on the host
+    /// bridge. See `charge_tick` for why this exists.
+    pub waiting_on_host: bool,
 }
 
 impl Task {
@@ -146,6 +148,7 @@ impl Task {
             kernel_stack_top,
             _kernel_stack: kernel_stack,
             restored_blob: None,
+            waiting_on_host: false,
         }
     }
 
@@ -169,6 +172,7 @@ impl Task {
             kernel_stack_top,
             _kernel_stack: kernel_stack,
             restored_blob: None,
+            waiting_on_host: false,
         }
     }
 
@@ -177,7 +181,21 @@ impl Task {
     }
 
     /// Charge one tick. Returns true if this exhausted the budget.
+    ///
+    /// A task waiting on the host bridge is neither charged nor killable, for
+    /// two reasons. The gentle one is the rule already applied to intents: an
+    /// agent should not pay for someone else being slow, and a model taking
+    /// three seconds is the host's latency, not the agent's compute.
+    ///
+    /// The hard one is a deadlock. The waiting task holds the single wire lock.
+    /// Exhaust it here and the scheduler stops selecting it — mid-syscall,
+    /// still holding that lock — and no agent can ever reach the bridge again.
+    /// The budget is not weakened: tokens are still metered on the way back,
+    /// and ticks resume the moment the answer arrives.
     pub fn charge_tick(&mut self) -> bool {
+        if self.waiting_on_host {
+            return false;
+        }
         self.used_ticks += 1;
         if self.used_ticks >= self.budget_ticks {
             self.state = State::Exhausted;
@@ -186,5 +204,4 @@ impl Task {
             false
         }
     }
-
 }

@@ -21,11 +21,15 @@ use x86_64::instructions::port::Port;
 
 const COM2: u16 = 0x2F8;
 
-/// How long to wait for a response before giving up. Coarse — this is a spin
-/// count, not real time — but generous enough that a local model answering in
-/// a second or two comes back well within it, while a missing bridge does not
-/// hang the system.
-const READ_TIMEOUT: u64 = 4_000_000_000;
+/// Spins before falling back to idling. A mock or cached answer arrives in
+/// microseconds, and paying a full timer tick for it would be silly.
+const FAST_SPINS: u64 = 200_000;
+
+/// Idle wake-ups to wait after that. Each is one interrupt — at 100 Hz, about
+/// 10 ms — so this is roughly two minutes. Generous, because a local model on a
+/// cold cache genuinely takes that long, and the system stays responsive
+/// throughout.
+const IDLE_WAKEUPS: u64 = 12_000;
 
 /// One infer in flight on the wire at a time. Two agents' requests interleaved
 /// on the same byte stream would corrupt both.
@@ -113,12 +117,29 @@ pub fn load(agent: &str) -> Option<String> {
 
 /// One request, one reply, with the wire held for the round trip. Two agents'
 /// traffic interleaved on the same byte stream would corrupt both.
+///
+/// The task is flagged as host-waiting for the duration, which stops the timer
+/// charging it for the host's latency and — more importantly — stops the
+/// scheduler killing it mid-round-trip while it holds this lock.
 fn transact(request: &str) -> Option<String> {
     let _guard = WIRE.lock();
+
+    set_host_wait(true);
     let mut line = String::from(request);
     line.push('\n');
     write_line(&line);
-    read_line()
+    let response = read_line();
+    set_host_wait(false);
+
+    response
+}
+
+/// The scheduler lock must be released before `read_line` re-enables
+/// interrupts, or the timer handler deadlocks against us on it.
+fn set_host_wait(waiting: bool) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        crate::sched::SCHEDULER.lock().set_host_wait(waiting);
+    });
 }
 
 fn write_line(line: &str) {
@@ -137,16 +158,28 @@ fn write_line(line: &str) {
 }
 
 /// Read until newline, or give up. Returns the line without the newline.
+///
+/// Spins briefly, then idles with interrupts enabled. That second part matters:
+/// `syscall` masks IF on entry (see SFMASK in userspace.rs), so a naive spin
+/// here would hold the CPU with the timer switched off for as long as the model
+/// took to answer — freezing every other agent and stopping the shell
+/// redrawing. Three seconds of thinking would look like three seconds of a
+/// hung machine.
+///
+/// `sti; hlt` instead parks the CPU, lets the timer fire, and lets the
+/// scheduler run everyone else while the host works.
 fn read_line() -> Option<String> {
+    use x86_64::instructions::interrupts;
+
     let mut data: Port<u8> = Port::new(COM2);
     let mut status: Port<u8> = Port::new(COM2 + 5);
 
     let mut bytes: Vec<u8> = Vec::new();
     let mut spins: u64 = 0;
+    let mut idles: u64 = 0;
 
     loop {
-        let ready = unsafe { status.read() & 0x01 != 0 };
-        if ready {
+        if unsafe { status.read() & 0x01 != 0 } {
             let byte = unsafe { data.read() };
             if byte == b'\n' {
                 return String::from_utf8(bytes).ok();
@@ -155,13 +188,26 @@ fn read_line() -> Option<String> {
                 bytes.push(byte);
             }
             spins = 0;
-        } else {
-            spins += 1;
-            if spins > READ_TIMEOUT {
-                return None;
-            }
-            core::hint::spin_loop();
+            idles = 0;
+            continue;
         }
+
+        if spins < FAST_SPINS {
+            spins += 1;
+            core::hint::spin_loop();
+            continue;
+        }
+
+        idles += 1;
+        if idles > IDLE_WAKEUPS {
+            return None;
+        }
+
+        // Atomic sti+hlt: enabling and halting separately would let an
+        // interrupt land in between and leave the CPU halted until the next
+        // one. Interrupts go back off on wake so the caller's invariant holds.
+        interrupts::enable_and_hlt();
+        interrupts::disable();
     }
 }
 

@@ -153,6 +153,14 @@ impl Scheduler {
         self.tasks.get_mut(self.current)?.restored_blob.take()
     }
 
+    /// Mark the running task as parked on the host bridge. See
+    /// `Task::charge_tick` for what this suspends and why.
+    pub fn set_host_wait(&mut self, waiting: bool) {
+        if let Some(task) = self.tasks.get_mut(self.current) {
+            task.waiting_on_host = waiting;
+        }
+    }
+
     pub fn used_tokens_of(&self, name: &str) -> Option<u64> {
         self.tasks.iter().find(|t| t.name == name).map(|t| t.used_tokens)
     }
