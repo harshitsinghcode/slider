@@ -1,4 +1,4 @@
-# Slider
+# HershyOS
 
 An agent-native operating system.
 
